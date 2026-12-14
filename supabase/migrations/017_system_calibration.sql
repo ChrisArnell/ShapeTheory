@@ -72,4 +72,6 @@ AS $$
 $$ LANGUAGE sql STABLE;
 
 REVOKE ALL ON FUNCTION get_system_calibration(TEXT) FROM PUBLIC;
+-- Supabase's default privileges grant anon execute on new functions; signed-in only here.
+REVOKE EXECUTE ON FUNCTION get_system_calibration(TEXT) FROM anon;
 GRANT EXECUTE ON FUNCTION get_system_calibration(TEXT) TO authenticated;
