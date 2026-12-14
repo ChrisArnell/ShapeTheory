@@ -276,6 +276,9 @@ export default function ShapeMusicHome() {
   // This prevents showing new user screen before we've checked the database
   const [shapeChecked, setShapeChecked] = useState(false)
   const [chatLoading, setChatLoading] = useState(false)
+  // After a few seconds of waiting, swap "Thinking..." for a hint that Abre is
+  // probably looking up a song (web search replies take ~15-20s)
+  const [chatSlow, setChatSlow] = useState(false)
   const [chatMessages, setChatMessages] = useState<{role: string, content: string}[]>([])
   const [input, setInput] = useState('')
   const [shapeUpdated, setShapeUpdated] = useState(false)
@@ -311,7 +314,17 @@ export default function ShapeMusicHome() {
     if (chatContainerRef.current) {
       chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight
     }
-  }, [chatMessages, chatLoading])
+  }, [chatMessages, chatLoading, chatSlow])
+
+  // Start a 5-second timer each time Abre starts replying; reset when she finishes
+  useEffect(() => {
+    if (!chatLoading) {
+      setChatSlow(false)
+      return
+    }
+    const timer = setTimeout(() => setChatSlow(true), 5000)
+    return () => clearTimeout(timer)
+  }, [chatLoading])
 
   // Check auth state and get/create music user
   useEffect(() => {
@@ -1335,7 +1348,9 @@ export default function ShapeMusicHome() {
                 ))}
                 {chatLoading && (
                   <div className="bg-gray-100 dark:bg-gray-800 p-3 rounded-lg mr-8">
-                    Thinking...
+                    {chatSlow
+                      ? "Still working, this usually means I'm looking up a song I don't know well."
+                      : 'Thinking...'}
                   </div>
                 )}
               </div>
