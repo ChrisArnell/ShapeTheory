@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import { describeCalc, type ProbabilityCalc } from '@/lib/hitProbability'
 
 interface Prediction {
   id: string
@@ -8,6 +9,8 @@ interface Prediction {
   artist?: string
   content_type: string
   hit_probability: number
+  calc?: Record<string, any>
+  user_initiated?: boolean
   status: 'suggested' | 'locked' | 'completed'
   predicted_at?: string
 }
@@ -134,8 +137,15 @@ export default function ActivePredictions({
                   <div>
                     <div className="font-semibold text-base">{displayTitle(pred)}</div>
                     <div className="text-sm text-gray-600 dark:text-gray-400">
-                      Abre thinks <span className="font-medium text-blue-600 dark:text-blue-400">{pred.hit_probability}%</span> chance you'll like this
+                      {pred.user_initiated ? 'You said' : 'Calculated'}{' '}
+                      <span className="font-medium text-blue-600 dark:text-blue-400">{pred.hit_probability}%</span> chance you'll like this
                     </div>
+                    {pred.calc && (
+                      <div className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                        {pred.user_initiated ? `App: ${Math.round(Number(pred.calc.blended) * 100)}% · ` : ''}
+                        {describeCalc(pred.calc as ProbabilityCalc)}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">

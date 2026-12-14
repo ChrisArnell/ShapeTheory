@@ -18,6 +18,8 @@ import {
   deletePrediction,
   getPendingPredictions,
   getCompletedPredictions,
+  getComponentCalibration,
+  type ComponentCalibration,
   getOrCreateAppUser,
   getAppUserId,
   AppType
@@ -47,6 +49,7 @@ interface LocalPrediction {
   ai_probability?: number
   user_initiated?: boolean
   reasoning?: string
+  calc?: Record<string, any>
   status: 'suggested' | 'locked' | 'completed'
   predicted_at?: string
   dbId?: string
@@ -195,6 +198,7 @@ export default function ShapeMusicHome() {
   const [shapeUpdated, setShapeUpdated] = useState(false)
   const [activePredictions, setActivePredictions] = useState<LocalPrediction[]>([])
   const [completedPredictions, setCompletedPredictions] = useState<CompletedPrediction[]>([])
+  const [componentCalibration, setComponentCalibration] = useState<ComponentCalibration[] | null>(null)
   const [historyExpanded, setHistoryExpanded] = useState(false)
   const [showAppInfo, setShowAppInfo] = useState(false)
   const [showAbreInfo, setShowAbreInfo] = useState(false)
@@ -459,6 +463,9 @@ export default function ShapeMusicHome() {
           })))
         }
 
+        // Per-part calibration of calculated hit chances (none until outcomes come in)
+        getComponentCalibration(appUserId, APP_TYPE).then(setComponentCalibration)
+
         // Load completed predictions
         const completed = await getCompletedPredictions(appUserId, APP_TYPE, null)
         if (completed && completed.length > 0) {
@@ -560,7 +567,8 @@ export default function ShapeMusicHome() {
           messages: newMessages,
           shape: shape.dimensions,
           shapebaseData,
-          userHistory
+          userHistory,
+          appUserId
         })
       })
       const data = await res.json()
@@ -596,6 +604,7 @@ export default function ShapeMusicHome() {
           ai_probability: pred.ai_probability,
           user_initiated: pred.user_initiated,
           reasoning: pred.reasoning,
+          calc: pred.calc,
           status: 'suggested' as const
         }))
         setActivePredictions(prev => [...prev, ...newPreds])
@@ -689,7 +698,8 @@ export default function ShapeMusicHome() {
       externalSource,
       year,
       prediction.ai_probability,
-      APP_TYPE
+      APP_TYPE,
+      prediction.calc ? { ...prediction.calc, reasoning: prediction.reasoning ?? null } : null
     )
 
     if (dbId) {
@@ -725,6 +735,7 @@ export default function ShapeMusicHome() {
       }, ...prev])
 
       setActivePredictions(prev => prev.filter(p => p.id !== predictionId))
+      getComponentCalibration(appUserId!, APP_TYPE).then(setComponentCalibration)
 
       // Send outcome to Abre (including fence now)
       if (shape && appUserId) {
@@ -757,7 +768,8 @@ export default function ShapeMusicHome() {
               messages: newMessages,
               shape: shape.dimensions,
               shapebaseData,
-              userHistory
+              userHistory,
+              appUserId
             })
           })
           const data = await res.json()
@@ -1294,6 +1306,14 @@ export default function ShapeMusicHome() {
                             {summary.weightedBrier !== null && (
                               <div className="text-xs text-gray-500">
                                 Brier score: {summary.weightedBrier.toFixed(3)} recent, {(summary.brier ?? 0).toFixed(3)} all time (0 is perfect; always saying 50% scores 0.250)
+                              </div>
+                            )}
+                            {componentCalibration && componentCalibration.length > 0 && (
+                              <div className="text-xs text-gray-500">
+                                Calculated hit chances, Brier by part ({componentCalibration[0].count} rated):{' '}
+                                {componentCalibration
+                                  .map(c => `${{ blend: 'blend', claude: "Claude's judgment", shape: 'shape match', listeners: 'similar listeners' }[c.part]} ${c.brier.toFixed(3)}${c.part !== 'blend' && c.count !== componentCalibration[0].count ? ` (${c.count})` : ''}`)
+                                  .join(' · ')}
                               </div>
                             )}
                           </div>
