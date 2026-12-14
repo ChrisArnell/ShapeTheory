@@ -12,6 +12,13 @@ import {
   type ListenerEvidence,
   type ProbabilityCalc,
 } from '@/lib/hitProbability'
+import {
+  SONG_SEARCH_PROMPT,
+  webSearchTool,
+  collectSearches,
+  songSearchRecord,
+  replyText,
+} from '@/lib/songSearch'
 
 // Give Claude time to think and answer before Vercel stops the function.
 // Recommending songs takes two model calls (pick songs, then write the reply
@@ -82,6 +89,8 @@ type PredictionInput = {
   shape_confidence?: number
   exploration?: boolean
   exploration_reason?: string
+  web_searched?: boolean
+  confidence_before_search?: number
 }
 
 type CalculatedPrediction = PredictionInput & {
@@ -90,7 +99,8 @@ type CalculatedPrediction = PredictionInput & {
 }
 
 // Tool definitions for music
-const tools: Anthropic.Messages.Tool[] = [
+const tools: Anthropic.Messages.ToolUnion[] = [
+  webSearchTool,
   {
     name: "update_shape",
     description: "Update one or more dimensions of the user's music shape based on their feedback. Only call this AFTER the user confirms your proposed adjustment.",
@@ -190,6 +200,14 @@ const tools: Anthropic.Messages.Tool[] = [
         exploration_reason: {
           type: "string",
           description: "When exploration is true: in a few words, what this pick tests (e.g. 'whether high rawness still works at low energy')."
+        },
+        web_searched: {
+          type: "boolean",
+          description: "True if you ran web_search on this song before this call. Search only songs you don't know (see LOOKING SONGS UP)."
+        },
+        confidence_before_search: {
+          type: "number",
+          description: "When web_searched is true: your shape_confidence for this recording BEFORE searching (same 0-1 scale). shape_confidence itself is your confidence after searching."
         }
       },
       required: ["title", "content_type", "hit_probability", "song_shape", "shape_confidence", "exploration"]
@@ -332,6 +350,8 @@ For user-initiated predictions (user says "I think X song will be 80%"):
 
 Exploration picks: set exploration true for a song you chose mainly to learn something about the listener, because you genuinely don't know if it will land or because it tests an edge of their shape, and say in exploration_reason what it tests. Set it false for songs you chose because you expect them to land, and for confident low matches. This flag is for the record; you don't need to mention it in your reply.
 
+${SONG_SEARCH_PROMPT}
+
 === CONTEXT ===
 User's music shape (${musicDimensions.length} dimensions, 1-10 scale):
 ${shapeContext}
@@ -392,13 +412,35 @@ We predict HIT probability (music "works" for them):
       )
     }
 
-    const response = await anthropic.messages.create({
+    // First call: Claude may look up songs it doesn't know, then picks songs.
+    // A long search turn can pause; resume it (up to 3 times) by sending the
+    // paused content back unchanged.
+    const firstTurn: Anthropic.Messages.Message[] = []
+    let response = await anthropic.messages.create({
       model: CLAUDE_MODEL,
       max_tokens: 16000,
       system: systemPrompt,
       tools: tools,
       messages: filteredMessages
     })
+    firstTurn.push(response)
+    for (let i = 0; i < 3 && response.stop_reason === 'pause_turn'; i++) {
+      response = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: 16000,
+        system: systemPrompt,
+        tools: tools,
+        messages: [
+          ...filteredMessages,
+          ...firstTurn.map(r => ({ role: 'assistant' as const, content: r.content })),
+        ]
+      })
+      firstTurn.push(response)
+    }
+    const pausedContent = firstTurn.slice(0, -1).map(r => ({ role: 'assistant' as const, content: r.content }))
+    const firstTurnBlocks = firstTurn.flatMap(r => r.content)
+    const searches = collectSearches(firstTurnBlocks)
+    let searchesBilled = firstTurn.reduce((n, r) => n + (r.usage.server_tool_use?.web_search_requests ?? 0), 0)
 
     // Extract text and tool calls
     let textResponse = ''
@@ -420,6 +462,10 @@ We predict HIT probability (music "works" for them):
           moodUpdate = (block.input as { mood: string }).mood
         }
       }
+    }
+    // A reply that drew on search results comes in cited pieces; keep it whole.
+    if (response.content.some(b => b.type === 'text' && (b.citations?.length ?? 0) > 0)) {
+      textResponse = replyText(response.content)
     }
 
     // Calculate each suggested song's hit chance. Similar-listener lookups run in parallel.
@@ -453,6 +499,9 @@ We predict HIT probability (music "works" for them):
           ? input.exploration_reason.slice(0, 300)
           : null,
       }
+      // Whether this song was looked up before the prediction, and how well
+      // Claude knew it before. Saved for comparing searched vs unsearched.
+      calc.search = songSearchRecord(input, searches, searchesBilled)
       const calculated = Math.round(calc.blended * 100)
       const prediction: CalculatedPrediction = {
         ...input,
@@ -511,6 +560,7 @@ We predict HIT probability (music "works" for them):
       // starts with a user message and matches what the model already saw.
       const followUpMessages = [
         ...filteredMessages,
+        ...pausedContent,
         { role: 'assistant' as const, content: response.content },
         { role: 'user' as const, content: toolResultMessages }
       ]
@@ -525,12 +575,13 @@ We predict HIT probability (music "works" for them):
         messages: followUpMessages
       })
 
-      const followUpText = followUpResponse.content
-        .filter((b): b is Anthropic.Messages.TextBlock => b.type === 'text')
-        .map(b => b.text)
-        .join('\n\n')
-        .trim()
+      searchesBilled += followUpResponse.usage.server_tool_use?.web_search_requests ?? 0
+      const followUpText = replyText(followUpResponse.content)
       if (followUpText) textResponse = followUpText
+    }
+
+    if (searchesBilled > 0) {
+      console.log(`Shape Music chat: ${searchesBilled} web search(es) this reply:`, searches.map(s => s.query))
     }
 
     return NextResponse.json({
