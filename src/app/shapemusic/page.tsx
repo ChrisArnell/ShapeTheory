@@ -13,6 +13,9 @@ import {
   savePrediction,
   recordOutcome,
   outcomeFromActual,
+  summarizeOutcomes,
+  recencyWeightedAverage,
+  HIT_RATE_HALF_LIFE,
   deletePrediction,
   getPendingPredictions,
   getCompletedPredictions,
@@ -458,7 +461,7 @@ export default function ShapeMusicHome() {
         }
 
         // Load completed predictions
-        const completed = await getCompletedPredictions(appUserId, APP_TYPE)
+        const completed = await getCompletedPredictions(appUserId, APP_TYPE, null)
         if (completed && completed.length > 0) {
           setCompletedPredictions(completed.map((p: any) => {
             const outcome = outcomeFromActual(p.actual_enjoyment)
@@ -1252,54 +1255,35 @@ export default function ShapeMusicHome() {
                     {/* Calibration Summary */}
                     <div className="px-4 py-3 bg-gray-50 dark:bg-gray-800 border-t dark:border-gray-700 text-sm">
                       {(() => {
-                        const total = completedPredictions.length
-                        const hits = completedPredictions.filter(p => p.outcome === 'hit').length
-                        const fences = completedPredictions.filter(p => p.outcome === 'fence').length
-                        const effectiveHits = hits + (fences * 0.5)
-                        const actualHitRate = total > 0
-                          ? Math.round((effectiveHits / total) * 100)
-                          : 0
+                        // completedPredictions is newest first (database order, new outcomes prepended),
+                        // the same order Abre's stats use.
+                        const summary = summarizeOutcomes(completedPredictions.map(p => p.outcome))
+                        const { total, effectiveHits } = summary
 
                         if (total === 0) {
                           return <span className="text-gray-500">No outcomes yet</span>
                         }
 
-                        // Exponential decay weighting (half-life of 10 predictions)
-                        // More recent predictions are weighted more heavily
-                        const HALF_LIFE = 10
-                        const DECAY = Math.pow(0.5, 1 / HALF_LIFE) // ~0.933
-
-                        // Sort by completion date, most recent first
-                        const sorted = [...completedPredictions].sort(
-                          (a, b) => new Date(b.completed_at).getTime() - new Date(a.completed_at).getTime()
+                        const weightedRate = Math.round((summary.weightedAccuracy ?? 0) * 100)
+                        const rawRate = Math.round((summary.accuracy ?? 0) * 100)
+                        const weightedAvgPrediction = Math.round(
+                          recencyWeightedAverage(completedPredictions.map(p => p.hit_probability)) ?? 0
                         )
-
-                        let weightedPredSum = 0
-                        let weightedActualSum = 0
-                        let totalWeight = 0
-
-                        sorted.forEach((pred, i) => {
-                          const weight = Math.pow(DECAY, i)
-                          weightedPredSum += weight * pred.hit_probability
-                          const actualValue = pred.outcome === 'hit' ? 100 : pred.outcome === 'fence' ? 50 : 0
-                          weightedActualSum += weight * actualValue
-                          totalWeight += weight
-                        })
-
-                        const weightedAvgPrediction = Math.round(weightedPredSum / totalWeight)
-                        const weightedActualRate = Math.round(weightedActualSum / totalWeight)
 
                         // Need at least 10 predictions to assess calibration
                         const canAssessCalibration = total >= 10
-                        const calibrationDiff = weightedAvgPrediction - weightedActualRate
+                        const calibrationDiff = weightedAvgPrediction - weightedRate
 
                         return (
                           <div className="space-y-1">
                             <div>
-                              <strong>{effectiveHits}/{total}</strong> hits ({actualHitRate}% hit rate)
+                              <strong>{weightedRate}%</strong> hit rate, weighted to recent predictions
                             </div>
                             <div className="text-xs text-gray-500">
-                              Avg prediction: {weightedAvgPrediction}% - Actual: {weightedActualRate}%
+                              All time: {effectiveHits} of {total} ({rawRate}%). Fences count half; a prediction {HIT_RATE_HALF_LIFE} back counts half as much as the latest.
+                            </div>
+                            <div className="text-xs text-gray-500">
+                              Avg prediction: {weightedAvgPrediction}% - Actual: {weightedRate}%
                               {canAssessCalibration && (
                                 Math.abs(calibrationDiff) <= 10
                                   ? ' - Well calibrated!'

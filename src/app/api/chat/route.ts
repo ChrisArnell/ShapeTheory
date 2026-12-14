@@ -125,7 +125,8 @@ export async function POST(request: Request) {
 
       if (stats && stats.total > 0) {
         userHistoryContext += `\n\nUSER'S PREDICTION TRACK RECORD:
-- ${stats.total} predictions completed: ${stats.hits} hits, ${stats.fences ?? 0} fence, ${stats.misses ?? 0} misses (${Math.round((stats.accuracy || 0) * 100)}% hit rate, fence counts as half)
+- Recent-weighted hit rate: ${Math.round((stats.weightedAccuracy ?? stats.accuracy ?? 0) * 100)}% (each prediction counts less the further back it is; one 10 predictions back counts half; fence counts as half a hit). Quote this as their hit rate.
+- All time: ${stats.effectiveHits ?? stats.hits} of ${stats.total} (${Math.round((stats.accuracy || 0) * 100)}%): ${stats.hits} hits, ${stats.fences ?? 0} fence, ${stats.misses ?? 0} misses
 - ${pending?.length || 0} pending (watching now)`
       }
 

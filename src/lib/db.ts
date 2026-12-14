@@ -403,8 +403,14 @@ export async function getPendingPredictions(userId: string, appType: AppType = '
 }
 
 // Get completed predictions (with outcomes)
-export async function getCompletedPredictions(userId: string, appType: AppType = 'entertainment') {
-  const { data, error } = await supabase
+// Ordered newest first: by completion time, then prediction time, then id.
+// Pass limit null for every completed prediction.
+export async function getCompletedPredictions(
+  userId: string,
+  appType: AppType = 'entertainment',
+  limit: number | null = 20
+) {
+  let query = supabase
     .from('predictions')
     .select(`
       id,
@@ -423,8 +429,13 @@ export async function getCompletedPredictions(userId: string, appType: AppType =
     .eq('user_id', userId)
     .eq('app_type', appType)
     .not('actual_enjoyment', 'is', null)
-    .order('completed_at', { ascending: false })
-    .limit(20)
+    .order('completed_at', { ascending: false, nullsFirst: false })
+    .order('predicted_at', { ascending: false })
+    .order('id', { ascending: true })
+
+  if (limit !== null) query = query.limit(limit)
+
+  const { data, error } = await query
 
   if (error) {
     console.error('Error fetching completed predictions:', error)
@@ -743,36 +754,75 @@ export function outcomeFromActual(actual: number): PredictionOutcome {
   return 'fence'
 }
 
-// Get prediction track-record stats for a user.
-// accuracy is the hit rate with a fence counted as half a hit,
-// the same rule the scoreboard on the Shape Music page uses.
+// Recency weighting for the hit rate.
+// Counted by predictions back, not by days: the most recent completed prediction
+// has weight 1, the one before it 0.5^(1/10), and so on, so a prediction
+// HIT_RATE_HALF_LIFE back counts half, 20 back a quarter, 50 back about 3%.
+export const HIT_RATE_HALF_LIFE = 10
+
+export function outcomeScore(outcome: PredictionOutcome): number {
+  return outcome === 'hit' ? 1 : outcome === 'fence' ? 0.5 : 0
+}
+
+// Weighted average of values ordered newest first, using the recency weights above.
+export function recencyWeightedAverage(valuesNewestFirst: number[]): number | null {
+  if (valuesNewestFirst.length === 0) return null
+  let weighted = 0
+  let totalWeight = 0
+  valuesNewestFirst.forEach((value, k) => {
+    const weight = Math.pow(0.5, k / HIT_RATE_HALF_LIFE)
+    weighted += weight * value
+    totalWeight += weight
+  })
+  return weighted / totalWeight
+}
+
+export interface OutcomeSummary {
+  total: number
+  hits: number
+  fences: number
+  misses: number
+  effectiveHits: number            // hits + half of fences
+  accuracy: number | null          // raw rate: effectiveHits / total
+  weightedAccuracy: number | null  // recency-weighted rate, the headline number
+}
+
+// Summarize outcomes ordered newest first. Every screen and Abre use this,
+// so they all report the same numbers.
+export function summarizeOutcomes(outcomesNewestFirst: PredictionOutcome[]): OutcomeSummary {
+  const total = outcomesNewestFirst.length
+  const hits = outcomesNewestFirst.filter(o => o === 'hit').length
+  const fences = outcomesNewestFirst.filter(o => o === 'fence').length
+  const misses = outcomesNewestFirst.filter(o => o === 'miss').length
+  const effectiveHits = hits + fences * 0.5
+  return {
+    total,
+    hits,
+    fences,
+    misses,
+    effectiveHits,
+    accuracy: total > 0 ? effectiveHits / total : null,
+    weightedAccuracy: recencyWeightedAverage(outcomesNewestFirst.map(outcomeScore))
+  }
+}
+
+// Get prediction track-record stats for a user, over all completed predictions,
+// ordered the same way as getCompletedPredictions.
 export async function getPredictionStats(userId: string, appType: AppType = 'entertainment') {
   const { data, error } = await supabase
     .from('predictions')
-    .select('actual_enjoyment')
+    .select('actual_enjoyment, completed_at')
     .eq('user_id', userId)
     .eq('app_type', appType)
     .not('actual_enjoyment', 'is', null)
+    .order('completed_at', { ascending: false, nullsFirst: false })
+    .order('predicted_at', { ascending: false })
+    .order('id', { ascending: true })
 
   if (error) {
     console.error('Error fetching stats:', error)
     return null
   }
 
-  if (!data || data.length === 0) {
-    return { total: 0, hits: 0, fences: 0, misses: 0, accuracy: null }
-  }
-
-  const outcomes = data.map(p => outcomeFromActual(p.actual_enjoyment))
-  const hits = outcomes.filter(o => o === 'hit').length
-  const fences = outcomes.filter(o => o === 'fence').length
-  const misses = outcomes.filter(o => o === 'miss').length
-
-  return {
-    total: data.length,
-    hits,
-    fences,
-    misses,
-    accuracy: (hits + fences * 0.5) / data.length
-  }
+  return summarizeOutcomes((data || []).map(p => outcomeFromActual(p.actual_enjoyment)))
 }
