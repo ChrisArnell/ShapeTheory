@@ -1,5 +1,9 @@
 import { NextResponse } from 'next/server'
 import Anthropic from '@anthropic-ai/sdk'
+import { CLAUDE_MODEL } from '@/lib/claude'
+
+// Give Claude time to think and answer before Vercel stops the function.
+export const maxDuration = 60
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -23,8 +27,8 @@ export async function POST(request: Request) {
     const { favorites } = await request.json()
 
     const message = await anthropic.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 1024,
+      model: CLAUDE_MODEL,
+      max_tokens: 16000,
       messages: [
         {
           role: 'user',

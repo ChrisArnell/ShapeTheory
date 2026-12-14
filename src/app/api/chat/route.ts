@@ -1,5 +1,9 @@
 import { NextResponse } from 'next/server'
 import Anthropic from '@anthropic-ai/sdk'
+import { CLAUDE_MODEL } from '@/lib/claude'
+
+// Give Claude time to think and answer before Vercel stops the function.
+export const maxDuration = 60
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -263,8 +267,8 @@ Keep responses conversational, not essay-like. This is a dialogue between friend
     }
 
     const response = await anthropic.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 1024,
+      model: CLAUDE_MODEL,
+      max_tokens: 16000,
       system: systemPrompt,
       tools: tools,
       messages: filteredMessages
@@ -335,18 +339,17 @@ Keep responses conversational, not essay-like. This is a dialogue between friend
       }
 
       // Make follow-up call to get Abre's actual response
+      // Reuse the same filtered history as the first call, so the conversation
+      // starts with a user message and matches what the model already saw.
       const followUpMessages = [
-        ...messages.map((m: any) => ({
-          role: m.role as 'user' | 'assistant',
-          content: m.content
-        })),
+        ...filteredMessages,
         { role: 'assistant' as const, content: response.content },
         { role: 'user' as const, content: toolResultMessages }
       ]
 
       const followUpResponse = await anthropic.messages.create({
-        model: 'claude-sonnet-4-20250514',
-        max_tokens: 1024,
+        model: CLAUDE_MODEL,
+        max_tokens: 16000,
         system: systemPrompt,
         tools: tools,
         messages: followUpMessages
