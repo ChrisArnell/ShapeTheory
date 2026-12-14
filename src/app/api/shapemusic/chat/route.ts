@@ -1,28 +1,91 @@
 import { NextResponse } from 'next/server'
 import Anthropic from '@anthropic-ai/sdk'
+import { createClient } from '@supabase/supabase-js'
 import { CLAUDE_MODEL } from '@/lib/claude'
+import {
+  MUSIC_DIMENSIONS,
+  SONG_DIMENSION_GUIDE,
+  LISTENER_SIGMA,
+  calculateHitProbability,
+  cleanShape,
+  describeCalc,
+  type ListenerEvidence,
+  type ProbabilityCalc,
+} from '@/lib/hitProbability'
 
 // Give Claude time to think and answer before Vercel stops the function.
-export const maxDuration = 60
+// Recommending songs takes two model calls (pick songs, then write the reply
+// with the calculated hit chances), so allow longer than a single call.
+export const maxDuration = 120
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 })
 
-// Music dimensions - placeholder until user provides the real ones
-// Hardcoded to avoid build-time Supabase client initialization issues
-const MUSIC_DIMENSIONS = [
-  'energy',
-  'complexity',
-  'lyrical_depth',
-  'nostalgia',
-  'rawness',
-  'emotional_intensity',
-  'groove',
-  'experimentation',
-  'authenticity',
-  'atmosphere'
-]
+const songShapeProperties = Object.fromEntries(
+  MUSIC_DIMENSIONS.map(dim => [dim, { type: 'number', description: SONG_DIMENSION_GUIDE[dim] }])
+)
+
+// Other listeners' results on one song, totals only. Returns null when the
+// database function isn't there yet or the lookup fails, so chat still works.
+async function fetchListenerEvidence(
+  userShape: Record<string, number>,
+  title: string,
+  artist: string | undefined,
+  excludeUser: string | undefined
+): Promise<ListenerEvidence | null> {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL
+  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  if (!url || !key) return null
+  try {
+    const supabase = createClient(url, key, { auth: { persistSession: false } })
+    const { data, error } = await supabase.rpc('listener_evidence_for_song', {
+      target_shape: userShape,
+      song_title: title,
+      song_artist: artist ?? null,
+      exclude_user: excludeUser ?? null,
+      app_type_filter: 'music',
+      sigma: LISTENER_SIGMA,
+    })
+    if (error) {
+      console.error('listener_evidence_for_song failed:', error.message)
+      return null
+    }
+    const row = Array.isArray(data) ? data[0] : data
+    if (!row) return null
+    return {
+      matched_songs: Number(row.matched_songs) || 0,
+      raters: Number(row.raters) || 0,
+      ratings: Number(row.ratings) || 0,
+      weighted_hits: Number(row.weighted_hits) || 0,
+      weighted_fences: Number(row.weighted_fences) || 0,
+      weighted_misses: Number(row.weighted_misses) || 0,
+      total_weight: Number(row.total_weight) || 0,
+      n_eff: Number(row.n_eff) || 0,
+      mean_distance: row.mean_distance == null ? null : Number(row.mean_distance),
+    }
+  } catch (err) {
+    console.error('listener evidence lookup error:', err)
+    return null
+  }
+}
+
+type PredictionInput = {
+  title: string
+  artist?: string
+  content_type: string
+  hit_probability: number
+  ai_probability?: number
+  reasoning?: string
+  user_initiated?: boolean
+  song_shape?: Record<string, number>
+  shape_confidence?: number
+}
+
+type CalculatedPrediction = PredictionInput & {
+  claude_probability: number | null
+  calc: ProbabilityCalc
+}
 
 // Tool definitions for music
 const tools: Anthropic.Messages.Tool[] = [
@@ -75,7 +138,7 @@ const tools: Anthropic.Messages.Tool[] = [
   },
   {
     name: "create_prediction",
-    description: "Creates a song suggestion in the UI. Call once per song you recommend.",
+    description: "Creates a song suggestion in the UI. Call once per song you recommend, before writing your reply. The app calculates the hit chance from your judgment, the song's shape and similar listeners' results, and sends it back; then write your reply using the calculated numbers.",
     input_schema: {
       type: "object",
       properties: {
@@ -94,11 +157,21 @@ const tools: Anthropic.Messages.Tool[] = [
         },
         hit_probability: {
           type: "number",
-          description: "The PRIMARY probability (0-100). If user_initiated, this is the USER's stated probability. Otherwise it's your estimate."
+          description: "If user_initiated, the USER's stated probability (0-100). Otherwise YOUR judgment of the hit chance (0-100); the app blends it with calculated parts."
         },
         ai_probability: {
           type: "number",
-          description: "YOUR probability estimate (0-100). REQUIRED when user_initiated is true - we want to track both predictions. Not needed when you're the only one predicting."
+          description: "YOUR probability estimate (0-100). REQUIRED when user_initiated is true. Not needed otherwise."
+        },
+        song_shape: {
+          type: "object",
+          description: "Your estimate of the SONG's own shape on the 10 music dimensions, each 1-10, describing the song and not the listener. Use the full range.",
+          properties: songShapeProperties,
+          required: [...MUSIC_DIMENSIONS]
+        },
+        shape_confidence: {
+          type: "number",
+          description: "0 to 1: how well you know this specific recording. 1 = know it well; 0.5 = know the artist, not this track; 0.2 = guessing from reputation."
         },
         reasoning: {
           type: "string",
@@ -109,14 +182,14 @@ const tools: Anthropic.Messages.Tool[] = [
           description: "True if the USER provided their own probability, false if you (Abre) are making the prediction alone"
         }
       },
-      required: ["title", "content_type", "hit_probability"]
+      required: ["title", "content_type", "hit_probability", "song_shape", "shape_confidence"]
     }
   }
 ]
 
 export async function POST(request: Request) {
   try {
-    const { messages, shape, shapebaseData, userHistory } = await request.json()
+    const { messages, shape, shapebaseData, userHistory, appUserId } = await request.json()
 
     // Use hardcoded music dimensions (user will provide real ones later)
     const musicDimensions = MUSIC_DIMENSIONS
@@ -235,15 +308,9 @@ When these ratings conflict with your instincts, trust the data. If an album you
     const systemPrompt = `You are Abre, the AI guide for Shape Music.
 
 === TOOL CALLING RULES (READ FIRST) ===
-When you recommend songs, you MUST call create_prediction for EACH song in the SAME response.
-
-Example - if recommending 3 songs, your response should contain:
-- Your text message explaining the songs
-- create_prediction tool call for song 1
-- create_prediction tool call for song 2
-- create_prediction tool call for song 3
-
-All tool calls go in ONE response - do not wait, do not spread across turns.
+When you recommend songs, call create_prediction for EACH song, all in the same response, BEFORE writing your reply. Don't write the reply in that response.
+For each song give: your own hit-chance judgment (hit_probability), the song's own shape on the 10 dimensions (song_shape), and how well you know the recording (shape_confidence).
+The app then calculates each song's hit chance from your judgment, the song's shape against the user's shape, and how similar listeners rated it, and sends the numbers back. Then write your reply, using the calculated numbers, not your own.
 The UI only shows songs with tool calls. No tool call = song doesn't appear.
 Only call create_prediction for songs you recommend in THIS reply. Songs you recommended in earlier messages were already added (earlier tool calls aren't shown in the chat history), and the user may have locked them in or set them aside. Never re-add them or say you forgot to add them.
 
@@ -251,6 +318,7 @@ For user-initiated predictions (user says "I think X song will be 80%"):
 - Set user_initiated: true
 - Set hit_probability to their number
 - Set ai_probability to YOUR estimate
+- Still give song_shape and shape_confidence
 
 === CONTEXT ===
 User's music shape (${musicDimensions.length} dimensions, 1-10 scale):
@@ -268,7 +336,7 @@ Be warm and friendly, and keep it short and plain. You don't need to be clever o
 === RECOMMENDATIONS ===
 - SONGS ONLY, under 5 minutes
 - Mix of match levels: high (85%+), medium (50-70%), low (<40%)
-- Format: "Song Title (Artist) - X% match"
+- Format: "Song Title (Artist) - X% match", where X is the calculated hit chance the app sent back
 - Give one short reason per song, tied to their shape. Low matches are valuable - they define shape edges - so say briefly why they won't fit.
 - Use their prediction record to set your hit chances and to avoid repeating songs they've already done, but don't comment on it.
 
@@ -325,15 +393,8 @@ We predict HIT probability (music "works" for them):
     let shapeUpdates: { updates: Record<string, number>, reasoning: string } | null = null
     let nameUpdate: string | null = null
     let moodUpdate: string | null = null
-    let newPredictions: {
-      title: string
-      artist?: string
-      content_type: string
-      hit_probability: number
-      ai_probability?: number
-      reasoning?: string
-      user_initiated?: boolean
-    }[] = []
+    const newPredictions: CalculatedPrediction[] = []
+    const calcByToolId = new Map<string, CalculatedPrediction>()
 
     for (const block of response.content) {
       if (block.type === 'text') {
@@ -345,22 +406,55 @@ We predict HIT probability (music "works" for them):
           nameUpdate = (block.input as { name: string }).name
         } else if (block.name === 'save_user_mood') {
           moodUpdate = (block.input as { mood: string }).mood
-        } else if (block.name === 'create_prediction') {
-          newPredictions.push(block.input as {
-            title: string
-            artist?: string
-            content_type: string
-            hit_probability: number
-            ai_probability?: number
-            reasoning?: string
-            user_initiated?: boolean
-          })
         }
       }
     }
 
-    // If Abre used tools but didn't provide text, continue the conversation
-    if (!textResponse && (shapeUpdates || nameUpdate || moodUpdate || newPredictions.length > 0)) {
+    // Calculate each suggested song's hit chance. Similar-listener lookups run in parallel.
+    const predictionBlocks = response.content.filter(
+      (b): b is Anthropic.Messages.ToolUseBlock => b.type === 'tool_use' && b.name === 'create_prediction'
+    )
+    const userShape: Record<string, number> = shape
+    await Promise.all(predictionBlocks.map(async block => {
+      const input = block.input as PredictionInput
+      const songShape = cleanShape(input.song_shape)
+      const userInitiated = !!input.user_initiated
+      const claudeProbability = userInitiated
+        ? (Number.isFinite(Number(input.ai_probability)) ? Number(input.ai_probability) : null)
+        : (Number.isFinite(Number(input.hit_probability)) ? Number(input.hit_probability) : null)
+      const listeners = await fetchListenerEvidence(userShape, input.title, input.artist, appUserId)
+      const calc = calculateHitProbability({
+        userShape,
+        songShape,
+        shapeConfidence: input.shape_confidence ?? null,
+        claudeProbability,
+        listeners,
+        userProbability: userInitiated ? Number(input.hit_probability) : null,
+      })
+      calc.model = CLAUDE_MODEL
+      const calculated = Math.round(calc.blended * 100)
+      const prediction: CalculatedPrediction = {
+        ...input,
+        claude_probability: claudeProbability,
+        // The user's own number stays the headline when they made the call;
+        // otherwise the headline is the calculated blend.
+        hit_probability: userInitiated ? Number(input.hit_probability) : calculated,
+        ai_probability: calculated,
+        calc,
+      }
+      calcByToolId.set(block.id, prediction)
+    }))
+    for (const block of predictionBlocks) {
+      const p = calcByToolId.get(block.id)
+      if (p) newPredictions.push(p)
+    }
+
+    // Any tool call goes back to the model with its result. When songs were
+    // suggested, the reply is always written in this second call, so the
+    // numbers in the text are the calculated ones.
+    const needsFollowUp = predictionBlocks.length > 0 ||
+      (!textResponse && (shapeUpdates || nameUpdate || moodUpdate))
+    if (needsFollowUp) {
       const toolResultMessages: any[] = []
 
       for (const block of response.content) {
@@ -373,8 +467,15 @@ We predict HIT probability (music "works" for them):
           } else if (block.name === 'save_user_mood') {
             resultContent = `Mood saved: ${moodUpdate}. Now give them a music recommendation that fits this mood and their shape.`
           } else if (block.name === 'create_prediction') {
-            const pred = block.input as { title: string; hit_probability: number }
-            resultContent = `Prediction locked in! ${pred.title} added to their active list at ${pred.hit_probability}% probability.`
+            const pred = calcByToolId.get(block.id)
+            if (pred) {
+              const calculated = Math.round(pred.calc.blended * 100)
+              resultContent = pred.user_initiated
+                ? `Recorded ${pred.title} at the user's ${pred.hit_probability}%. App's calculated hit chance: ${calculated}% (${describeCalc(pred.calc)}).`
+                : `Added ${pred.title}. Calculated hit chance: ${calculated}% (${describeCalc(pred.calc)}). Use ${calculated}% in your reply.`
+            } else {
+              resultContent = 'Added.'
+            }
           }
           toolResultMessages.push({
             type: 'tool_result',
@@ -392,30 +493,22 @@ We predict HIT probability (music "works" for them):
         { role: 'user' as const, content: toolResultMessages }
       ]
 
+      // No more tool calls here: every suggested song already has its calculation.
       const followUpResponse = await anthropic.messages.create({
         model: CLAUDE_MODEL,
         max_tokens: 16000,
         system: systemPrompt,
         tools: tools,
+        tool_choice: { type: 'none' },
         messages: followUpMessages
       })
 
-      for (const block of followUpResponse.content) {
-        if (block.type === 'text') {
-          textResponse = block.text
-        } else if (block.type === 'tool_use' && block.name === 'create_prediction') {
-          // Capture any additional predictions from the follow-up response
-          newPredictions.push(block.input as {
-            title: string
-            artist?: string
-            content_type: string
-            hit_probability: number
-            ai_probability?: number
-            reasoning?: string
-            user_initiated?: boolean
-          })
-        }
-      }
+      const followUpText = followUpResponse.content
+        .filter((b): b is Anthropic.Messages.TextBlock => b.type === 'text')
+        .map(b => b.text)
+        .join('\n\n')
+        .trim()
+      if (followUpText) textResponse = followUpText
     }
 
     return NextResponse.json({

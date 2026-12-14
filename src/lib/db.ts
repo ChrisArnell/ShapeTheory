@@ -336,7 +336,8 @@ export async function savePrediction(
   externalSource?: string,
   year?: number,
   aiPredictedEnjoyment?: number,
-  appType: AppType = 'entertainment'
+  appType: AppType = 'entertainment',
+  probabilityCalc?: Record<string, any> | null
 ) {
   // Find or create canonical content record
   const contentId = await findOrCreateContent(
@@ -354,28 +355,106 @@ export async function savePrediction(
     return null
   }
 
-  // Save prediction with shape snapshot
-  const { data: prediction, error } = await supabase
+  // Save prediction with shape snapshot, and the full hit-chance calculation when there is one
+  const row: Record<string, any> = {
+    user_id: userId,
+    content_id: contentId,
+    predicted_enjoyment: predictedEnjoyment,
+    ai_predicted_enjoyment: aiPredictedEnjoyment,
+    user_shape_snapshot: userShapeSnapshot,
+    mood_before: moodBefore,
+    app_type: appType,
+    predicted_at: new Date().toISOString()
+  }
+  if (probabilityCalc) row.probability_calc = probabilityCalc
+
+  let { data: prediction, error } = await supabase
     .from('predictions')
-    .insert({
-      user_id: userId,
-      content_id: contentId,
-      predicted_enjoyment: predictedEnjoyment,
-      ai_predicted_enjoyment: aiPredictedEnjoyment,
-      user_shape_snapshot: userShapeSnapshot,
-      mood_before: moodBefore,
-      app_type: appType,
-      predicted_at: new Date().toISOString()
-    })
+    .insert(row)
     .select('id')
     .single()
 
-  if (error) {
+  // If the database doesn't have the probability_calc column yet, save without it.
+  if (error && probabilityCalc && /probability_calc/.test(error.message || '')) {
+    console.warn('probability_calc column missing; saving prediction without the calculation')
+    delete row.probability_calc
+    ;({ data: prediction, error } = await supabase
+      .from('predictions')
+      .insert(row)
+      .select('id')
+      .single())
+  }
+
+  if (error || !prediction) {
     console.error('Error saving prediction:', error)
     return null
   }
 
+  // Keep Claude's estimate of the song's shape with the song, for later refits.
+  if (probabilityCalc?.song_shape) {
+    const { error: shapeError } = await supabase
+      .from('song_shape_estimates')
+      .insert({
+        content_id: contentId,
+        prediction_id: prediction.id,
+        app_type: appType,
+        shape: probabilityCalc.song_shape,
+        confidence: probabilityCalc.shape_confidence ?? null,
+        source: 'claude',
+        model: probabilityCalc.model ?? null
+      })
+    if (shapeError) console.warn('Could not save song shape estimate:', shapeError.message)
+  }
+
   return prediction.id
+}
+
+// Per-part calibration: for completed predictions that carry a calculation,
+// how well each part (Claude's judgment, shape match, similar listeners, blend)
+// predicted the outcome. Returns null if the column isn't there yet.
+export async function getComponentCalibration(userId: string, appType: AppType = 'music') {
+  const { data, error } = await supabase
+    .from('predictions')
+    .select('probability_calc, actual_enjoyment')
+    .eq('user_id', userId)
+    .eq('app_type', appType)
+    .not('actual_enjoyment', 'is', null)
+    .not('probability_calc', 'is', null)
+
+  if (error) return null
+  return summarizeComponentCalibration(data || [])
+}
+
+export interface ComponentCalibration {
+  part: 'blend' | 'claude' | 'shape' | 'listeners'
+  count: number
+  avgPredicted: number
+  actual: number
+  brier: number
+}
+
+export function summarizeComponentCalibration(
+  rows: { probability_calc: any; actual_enjoyment: number | null }[]
+): ComponentCalibration[] {
+  const parts: ComponentCalibration['part'][] = ['blend', 'claude', 'shape', 'listeners']
+  return parts.map(part => {
+    let n = 0, sumP = 0, sumO = 0, sumSq = 0
+    for (const r of rows) {
+      if (r.actual_enjoyment === null || r.actual_enjoyment === undefined) continue
+      const c = r.probability_calc
+      const p = part === 'blend' ? c?.blended : c?.components?.[part]?.p
+      if (typeof p !== 'number') continue
+      const o = outcomeScore(outcomeFromActual(Number(r.actual_enjoyment)))
+      n++; sumP += p; sumO += o; sumSq += (p - o) ** 2
+    }
+    return {
+      part,
+      count: n,
+      avgPredicted: n ? sumP / n : 0,
+      actual: n ? sumO / n : 0,
+      brier: n ? sumSq / n : 0
+    }
+  }).filter(c => c.count > 0)
 }
 
 // Get pending predictions (committed but no outcome yet)
