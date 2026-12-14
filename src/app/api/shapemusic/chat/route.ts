@@ -245,6 +245,7 @@ Example - if recommending 3 songs, your response should contain:
 
 All tool calls go in ONE response - do not wait, do not spread across turns.
 The UI only shows songs with tool calls. No tool call = song doesn't appear.
+Only call create_prediction for songs you recommend in THIS reply. Songs you recommended in earlier messages were already added (earlier tool calls aren't shown in the chat history), and the user may have locked them in or set them aside. Never re-add them or say you forgot to add them.
 
 For user-initiated predictions (user says "I think X song will be 80%"):
 - Set user_initiated: true
