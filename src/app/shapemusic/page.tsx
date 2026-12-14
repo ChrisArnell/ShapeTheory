@@ -12,6 +12,7 @@ import {
   saveUserProfile,
   savePrediction,
   recordOutcome,
+  outcomeFromActual,
   deletePrediction,
   getPendingPredictions,
   getCompletedPredictions,
@@ -460,9 +461,7 @@ export default function ShapeMusicHome() {
         const completed = await getCompletedPredictions(appUserId, APP_TYPE)
         if (completed && completed.length > 0) {
           setCompletedPredictions(completed.map((p: any) => {
-            let outcome: 'hit' | 'miss' | 'fence' = 'fence'
-            if (p.actual_enjoyment >= 8) outcome = 'hit'
-            else if (p.actual_enjoyment <= 2) outcome = 'miss'
+            const outcome = outcomeFromActual(p.actual_enjoyment)
             return {
               id: p.id,
               title: p.content?.title || 'Unknown',

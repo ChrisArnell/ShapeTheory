@@ -125,14 +125,14 @@ export async function POST(request: Request) {
 
       if (stats && stats.total > 0) {
         userHistoryContext += `\n\nUSER'S PREDICTION TRACK RECORD:
-- ${stats.total} predictions completed, ${stats.hits} hits, ${Math.round((stats.accuracy || 0) * 100)}% hit rate
+- ${stats.total} predictions completed: ${stats.hits} hits, ${stats.fences ?? 0} fence, ${stats.misses ?? 0} misses (${Math.round((stats.accuracy || 0) * 100)}% hit rate, fence counts as half)
 - ${pending?.length || 0} pending (watching now)`
       }
 
       if (completed && completed.length > 0) {
         const recentHistory = completed.slice(0, 8).map((p: any) => {
-          // actual_enjoyment: 10=hit, 5=fence, 0=miss
-          const outcomeStr = p.actual_enjoyment >= 10 ? 'HIT' : p.actual_enjoyment >= 5 ? 'FENCE' : 'MISS'
+          // actual_enjoyment: 10=hit, 5=fence, 0=miss (older rows: 8+ hit, 3-7 fence)
+          const outcomeStr = p.actual_enjoyment >= 8 ? 'HIT' : p.actual_enjoyment > 2 ? 'FENCE' : 'MISS'
           return `- ${p.content?.title}: predicted ${p.predicted_enjoyment}% → ${outcomeStr}`
         }).join('\n')
         userHistoryContext += `\n\nRECENT HISTORY (reference this!):\n${recentHistory}`

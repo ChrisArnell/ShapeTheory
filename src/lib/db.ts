@@ -731,11 +731,25 @@ export async function saveBudBio(userId: string, budBio: string, appType: AppTyp
   return true
 }
 
-// Get prediction accuracy stats for a user
+// Outcome scale used by Shape Music and the chat apps.
+// predicted_enjoyment holds Abre's hit probability (0-100%).
+// actual_enjoyment holds the outcome the user tapped: 10 = hit, 5 = fence, 0 = miss.
+// Older entertainment rows also have 7, 8 and 9, so anything 8 or above counts as a hit.
+export type PredictionOutcome = 'hit' | 'fence' | 'miss'
+
+export function outcomeFromActual(actual: number): PredictionOutcome {
+  if (actual >= 8) return 'hit'
+  if (actual <= 2) return 'miss'
+  return 'fence'
+}
+
+// Get prediction track-record stats for a user.
+// accuracy is the hit rate with a fence counted as half a hit,
+// the same rule the scoreboard on the Shape Music page uses.
 export async function getPredictionStats(userId: string, appType: AppType = 'entertainment') {
   const { data, error } = await supabase
     .from('predictions')
-    .select('predicted_enjoyment, actual_enjoyment')
+    .select('actual_enjoyment')
     .eq('user_id', userId)
     .eq('app_type', appType)
     .not('actual_enjoyment', 'is', null)
@@ -746,17 +760,19 @@ export async function getPredictionStats(userId: string, appType: AppType = 'ent
   }
 
   if (!data || data.length === 0) {
-    return { total: 0, hits: 0, accuracy: null }
+    return { total: 0, hits: 0, fences: 0, misses: 0, accuracy: null }
   }
 
-  // Calculate accuracy (within 2 points = hit)
-  const hits = data.filter(p =>
-    Math.abs(p.predicted_enjoyment - p.actual_enjoyment) <= 2
-  ).length
+  const outcomes = data.map(p => outcomeFromActual(p.actual_enjoyment))
+  const hits = outcomes.filter(o => o === 'hit').length
+  const fences = outcomes.filter(o => o === 'fence').length
+  const misses = outcomes.filter(o => o === 'miss').length
 
   return {
     total: data.length,
     hits,
-    accuracy: hits / data.length
+    fences,
+    misses,
+    accuracy: (hits + fences * 0.5) / data.length
   }
 }
