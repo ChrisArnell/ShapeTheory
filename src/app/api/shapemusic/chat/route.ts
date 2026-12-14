@@ -80,6 +80,8 @@ type PredictionInput = {
   user_initiated?: boolean
   song_shape?: Record<string, number>
   shape_confidence?: number
+  exploration?: boolean
+  exploration_reason?: string
 }
 
 type CalculatedPrediction = PredictionInput & {
@@ -180,9 +182,17 @@ const tools: Anthropic.Messages.Tool[] = [
         user_initiated: {
           type: "boolean",
           description: "True if the USER provided their own probability, false if you (Abre) are making the prediction alone"
+        },
+        exploration: {
+          type: "boolean",
+          description: "True if you picked this song mainly to learn something about the listener: you genuinely don't know whether it will land, or it tests an edge of their shape. False if you picked it because you expect it to land (or expect it to miss for a reason you're already sure of). Always false for user-initiated predictions."
+        },
+        exploration_reason: {
+          type: "string",
+          description: "When exploration is true: in a few words, what this pick tests (e.g. 'whether high rawness still works at low energy')."
         }
       },
-      required: ["title", "content_type", "hit_probability", "song_shape", "shape_confidence"]
+      required: ["title", "content_type", "hit_probability", "song_shape", "shape_confidence", "exploration"]
     }
   }
 ]
@@ -320,6 +330,8 @@ For user-initiated predictions (user says "I think X song will be 80%"):
 - Set ai_probability to YOUR estimate
 - Still give song_shape and shape_confidence
 
+Exploration picks: set exploration true for a song you chose mainly to learn something about the listener, because you genuinely don't know if it will land or because it tests an edge of their shape, and say in exploration_reason what it tests. Set it false for songs you chose because you expect them to land, and for confident low matches. This flag is for the record; you don't need to mention it in your reply.
+
 === CONTEXT ===
 User's music shape (${musicDimensions.length} dimensions, 1-10 scale):
 ${shapeContext}
@@ -432,9 +444,19 @@ We predict HIT probability (music "works" for them):
         userProbability: userInitiated ? Number(input.hit_probability) : null,
       })
       calc.model = CLAUDE_MODEL
+      // Why the song was picked, kept with the calculation. The exploration
+      // flag itself is saved in its own column (predictions.exploration).
+      const exploration = userInitiated ? false : input.exploration === true
+      calc.selection = {
+        exploration,
+        reason: exploration && typeof input.exploration_reason === 'string'
+          ? input.exploration_reason.slice(0, 300)
+          : null,
+      }
       const calculated = Math.round(calc.blended * 100)
       const prediction: CalculatedPrediction = {
         ...input,
+        exploration,
         claude_probability: claudeProbability,
         // The user's own number stays the headline when they made the call;
         // otherwise the headline is the calculated blend.

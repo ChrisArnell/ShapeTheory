@@ -19,9 +19,14 @@ import {
   getPendingPredictions,
   getCompletedPredictions,
   getComponentCalibration,
+  getSystemCalibration,
+  type SystemCalibrationRow,
   type ComponentCalibration,
   getOrCreateAppUser,
   getAppUserId,
+  createAssessment,
+  updateAssessment,
+  type AssessmentTurn,
   AppType
 } from '@/lib/db'
 import ShapeRadar from '@/components/ShapeRadar'
@@ -50,6 +55,7 @@ interface LocalPrediction {
   user_initiated?: boolean
   reasoning?: string
   calc?: Record<string, any>
+  exploration?: boolean
   status: 'suggested' | 'locked' | 'completed'
   predicted_at?: string
   dbId?: string
@@ -106,6 +112,83 @@ function loadChatSession(userId: string): { role: string; content: string }[] | 
 function clearChatSession() {
   if (typeof window === 'undefined') return
   localStorage.removeItem(CHAT_STORAGE_KEY)
+}
+
+// The song whose rating conversation is being captured right now. After a
+// rating, the next few chat turns are saved word for word to that song's
+// assessment record until the talk moves on.
+const ASSESSMENT_STORAGE_KEY = 'shapemusic_open_assessment'
+const ASSESSMENT_TIMEOUT_MS = 30 * 60 * 1000 // stop capturing after 30 quiet minutes
+const ASSESSMENT_MAX_USER_TURNS = 4
+
+// The outcome message the app sends Abre after a rating. It stays in the chat
+// history so Abre's follow-up has context, but isn't shown in the chat.
+const OUTCOME_MESSAGE_PREFIX = '[PREDICTION OUTCOME:'
+
+interface OpenAssessment {
+  id: string
+  userId: string
+  title: string
+  outcome: 'hit' | 'miss' | 'fence'
+  predicted: number
+  note: string
+  conversation: AssessmentTurn[]
+  userTurns: number
+  lastActivity: number
+}
+
+function loadOpenAssessment(userId: string): OpenAssessment | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const stored = localStorage.getItem(ASSESSMENT_STORAGE_KEY)
+    if (!stored) return null
+    const a: OpenAssessment = JSON.parse(stored)
+    if (a.userId !== userId || Date.now() - a.lastActivity > ASSESSMENT_TIMEOUT_MS) {
+      localStorage.removeItem(ASSESSMENT_STORAGE_KEY)
+      return null
+    }
+    return a
+  } catch {
+    localStorage.removeItem(ASSESSMENT_STORAGE_KEY)
+    return null
+  }
+}
+
+function storeOpenAssessment(a: OpenAssessment | null) {
+  if (typeof window === 'undefined') return
+  if (a) localStorage.setItem(ASSESSMENT_STORAGE_KEY, JSON.stringify(a))
+  else localStorage.removeItem(ASSESSMENT_STORAGE_KEY)
+}
+
+// Ask Claude for the summary layer and save it. Returns whether the
+// conversation has moved off the song.
+async function summarizeAssessment(a: OpenAssessment): Promise<boolean> {
+  try {
+    const res = await fetch('/api/shapemusic/assessment', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: a.title,
+        outcome: a.outcome,
+        predicted: a.predicted,
+        note: a.note,
+        conversation: a.conversation,
+      }),
+    })
+    if (!res.ok) return false
+    const data = await res.json()
+    if (typeof data.summary === 'string') {
+      await updateAssessment(a.id, {
+        summary: data.summary,
+        summary_version: data.version,
+        summary_model: data.model,
+      })
+    }
+    return data.moved_on === true
+  } catch (err) {
+    console.warn('Assessment summary failed:', err)
+    return false
+  }
 }
 
 // Beta sign-in: email only, no password, no email sent.
@@ -199,6 +282,7 @@ export default function ShapeMusicHome() {
   const [activePredictions, setActivePredictions] = useState<LocalPrediction[]>([])
   const [completedPredictions, setCompletedPredictions] = useState<CompletedPrediction[]>([])
   const [componentCalibration, setComponentCalibration] = useState<ComponentCalibration[] | null>(null)
+  const [systemCalibration, setSystemCalibration] = useState<SystemCalibrationRow[] | null>(null)
   const [historyExpanded, setHistoryExpanded] = useState(false)
   const [showAppInfo, setShowAppInfo] = useState(false)
   const [showAbreInfo, setShowAbreInfo] = useState(false)
@@ -465,6 +549,7 @@ export default function ShapeMusicHome() {
 
         // Per-part calibration of calculated hit chances (none until outcomes come in)
         getComponentCalibration(appUserId, APP_TYPE).then(setComponentCalibration)
+        getSystemCalibration(APP_TYPE).then(setSystemCalibration)
 
         // Load completed predictions
         const completed = await getCompletedPredictions(appUserId, APP_TYPE, null)
@@ -549,7 +634,8 @@ export default function ShapeMusicHome() {
   const sendMessage = async () => {
     if (!input.trim() || !shape || !appUserId) return
 
-    const newMessages = [...chatMessages, { role: 'user', content: input }]
+    const userText = input
+    const newMessages = [...chatMessages, { role: 'user', content: userText }]
     setChatMessages(newMessages)
     setInput('')
     setChatLoading(true)
@@ -605,12 +691,15 @@ export default function ShapeMusicHome() {
           user_initiated: pred.user_initiated,
           reasoning: pred.reasoning,
           calc: pred.calc,
+          exploration: pred.exploration,
           status: 'suggested' as const
         }))
         setActivePredictions(prev => [...prev, ...newPreds])
       }
 
       setChatMessages([...newMessages, { role: 'assistant', content: data.response }])
+
+      captureAssessmentTurn(userText, data.response ?? '', !!(data.newPredictions && data.newPredictions.length > 0))
     } catch (err) {
       console.error('Error sending message:', err)
     }
@@ -618,7 +707,45 @@ export default function ShapeMusicHome() {
     setChatLoading(false)
   }
 
+  // After a rating, add the next chat exchange to that song's assessment
+  // record, refresh its summary, and stop once the talk moves on.
+  const captureAssessmentTurn = (userText: string, reply: string, madeNewPredictions: boolean) => {
+    if (!appUserId) return
+    const open = loadOpenAssessment(appUserId)
+    if (!open) return
+    const now = new Date().toISOString()
+    const a: OpenAssessment = {
+      ...open,
+      conversation: [
+        ...open.conversation,
+        { role: 'user', content: userText, at: now },
+        ...(reply ? [{ role: 'assistant' as const, content: reply, at: now }] : []),
+      ],
+      userTurns: open.userTurns + 1,
+      lastActivity: Date.now(),
+    }
+    const reachedLimit = madeNewPredictions || a.userTurns >= ASSESSMENT_MAX_USER_TURNS
+    storeOpenAssessment(reachedLimit ? null : a)
+    ;(async () => {
+      await updateAssessment(a.id, { conversation: a.conversation })
+      const movedOn = await summarizeAssessment(a)
+      if (movedOn || reachedLimit) {
+        if (movedOn && loadOpenAssessment(appUserId)?.id === a.id) storeOpenAssessment(null)
+        await updateAssessment(a.id, { capture_closed: true })
+      }
+    })()
+  }
+
+  // Stop capturing for the current song (new rating, new conversation, sign-out).
+  const closeOpenAssessment = () => {
+    if (!appUserId) return
+    const open = loadOpenAssessment(appUserId)
+    storeOpenAssessment(null)
+    if (open) updateAssessment(open.id, { capture_closed: true })
+  }
+
   const handleSignOut = async () => {
+    closeOpenAssessment()
     clearChatSession()
     await supabase.auth.signOut()
     setShape(null)
@@ -629,6 +756,7 @@ export default function ShapeMusicHome() {
   }
 
   const startNewConversation = () => {
+    closeOpenAssessment()
     clearChatSession()
     setChatMessages([{
       role: 'assistant',
@@ -699,7 +827,11 @@ export default function ShapeMusicHome() {
       year,
       prediction.ai_probability,
       APP_TYPE,
-      prediction.calc ? { ...prediction.calc, reasoning: prediction.reasoning ?? null } : null
+      prediction.calc ? { ...prediction.calc, reasoning: prediction.reasoning ?? null } : null,
+      {
+        predictorVersion: prediction.calc?.version,
+        exploration: prediction.user_initiated ? false : prediction.exploration,
+      }
     )
 
     if (dbId) {
@@ -736,6 +868,7 @@ export default function ShapeMusicHome() {
 
       setActivePredictions(prev => prev.filter(p => p.id !== predictionId))
       getComponentCalibration(appUserId!, APP_TYPE).then(setComponentCalibration)
+      getSystemCalibration(APP_TYPE).then(setSystemCalibration)
 
       // Send outcome to Abre (including fence now)
       if (shape && appUserId) {
@@ -751,9 +884,10 @@ export default function ShapeMusicHome() {
           instruction = 'Acknowledge the mixed feelings. The comment explains what worked or didn\'t.'
         }
 
-        const outcomeMessage = `[PREDICTION OUTCOME: "${prediction.title}" - predicted ${prediction.hit_probability}%, result: ${outcomeLabel}.${notesSection} Keep it brief (1-2 sentences). ${instruction} Don't be over the top.]`
+        const outcomeMessage = `${OUTCOME_MESSAGE_PREFIX} "${prediction.title}" - predicted ${prediction.hit_probability}%, result: ${outcomeLabel}.${notesSection} Keep it brief (1-2 sentences). ${instruction} Don't be over the top.]`
 
         const newMessages = [...chatMessages, { role: 'user', content: outcomeMessage }]
+        let abreReply = ''
 
         try {
           const [shapebaseData, userHistory] = await Promise.all([
@@ -775,10 +909,43 @@ export default function ShapeMusicHome() {
           const data = await res.json()
 
           if (data.response) {
-            setChatMessages(prev => [...prev, { role: 'assistant', content: data.response }])
+            // Keep the outcome message in the history (hidden in the chat) so
+            // Abre knows which song the follow-up is about.
+            setChatMessages(prev => [
+              ...prev,
+              { role: 'user', content: outcomeMessage },
+              { role: 'assistant', content: data.response },
+            ])
           }
+          abreReply = data.response ?? ''
         } catch (err) {
           console.error('Error getting Abre comment:', err)
+        }
+
+        // Start this song's assessment record: the outcome message and Abre's
+        // reply, word for word. Later chat turns about the song are added to it.
+        closeOpenAssessment()
+        const now = new Date().toISOString()
+        const conversation: AssessmentTurn[] = [
+          { role: 'app', content: outcomeMessage, at: now },
+          ...(abreReply ? [{ role: 'assistant' as const, content: abreReply, at: now }] : []),
+        ]
+        const assessmentId = await createAssessment(prediction.dbId, outcome, conversation)
+        if (assessmentId) {
+          const a: OpenAssessment = {
+            id: assessmentId,
+            userId: appUserId,
+            title: prediction.title,
+            outcome,
+            predicted: prediction.hit_probability,
+            note: notes ?? '',
+            conversation,
+            userTurns: 0,
+            lastActivity: Date.now(),
+          }
+          storeOpenAssessment(a)
+          // Nothing to summarize until the listener has said something.
+          if (notes) summarizeAssessment(a)
         }
       }
     }
@@ -1154,7 +1321,7 @@ export default function ShapeMusicHome() {
             {/* Chat Interface */}
             <div className="border dark:border-gray-700 rounded-lg overflow-hidden">
               <div ref={chatContainerRef} className="h-72 overflow-y-auto p-4 space-y-3">
-                {chatMessages.map((msg, i) => (
+                {chatMessages.map((msg, i) => (msg.role === 'user' && msg.content.startsWith(OUTCOME_MESSAGE_PREFIX)) ? null : (
                   <div
                     key={i}
                     className={`p-3 rounded-lg ${
@@ -1308,6 +1475,28 @@ export default function ShapeMusicHome() {
                                 Brier score: {summary.weightedBrier.toFixed(3)} recent, {(summary.brier ?? 0).toFixed(3)} all time (0 is perfect; always saying 50% scores 0.250)
                               </div>
                             )}
+                            {(() => {
+                              const overall = systemCalibration?.find(r => r.predictorVersion === 'all' && r.part === 'stated')
+                              if (!overall) return null
+                              const partNames: Record<string, string> = { stated: 'shown', blend: 'blend', claude: "Claude's judgment", shape: 'shape match', listeners: 'similar listeners' }
+                              const versions = Array.from(new Set(
+                                (systemCalibration || []).map(r => r.predictorVersion).filter(v => v !== 'all')
+                              )).sort()
+                              return (
+                                <div className="text-xs text-gray-500">
+                                  Whole system: Brier {overall.brier.toFixed(3)} across {overall.count} ratings from {overall.listeners} {overall.listeners === 1 ? 'listener' : 'listeners'}
+                                  {versions.map(v => {
+                                    const rows = (systemCalibration || []).filter(r => r.predictorVersion === v)
+                                    const parts = rows.filter(r => r.part !== 'stated')
+                                    const shown = rows.find(r => r.part === 'stated')
+                                    const detail = parts.length > 0
+                                      ? parts.map(r => `${partNames[r.part]} ${r.brier.toFixed(3)}${r.count !== (shown?.count ?? r.count) ? ` (${r.count})` : ''}`).join(' · ')
+                                      : `${shown?.brier.toFixed(3) ?? ''}`
+                                    return <div key={v}>{v} ({shown?.count ?? 0} rated): {detail}</div>
+                                  })}
+                                </div>
+                              )
+                            })()}
                             {componentCalibration && componentCalibration.length > 0 && (
                               <div className="text-xs text-gray-500">
                                 Calculated hit chances, Brier by part ({componentCalibration[0].count} rated):{' '}

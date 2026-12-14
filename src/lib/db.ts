@@ -322,6 +322,10 @@ export async function findOrCreateContent(
   return newContent.id
 }
 
+// Columns added by later migrations. If one isn't there yet, the prediction
+// is still saved without it.
+const OPTIONAL_PREDICTION_COLUMNS = ['probability_calc', 'predictor_version', 'exploration']
+
 // Save a prediction (commit to watching something)
 // predictedEnjoyment is the PRIMARY prediction (user's if user_initiated, AI's otherwise)
 // aiPredictedEnjoyment is Abre's prediction when user provides their own
@@ -337,7 +341,15 @@ export async function savePrediction(
   year?: number,
   aiPredictedEnjoyment?: number,
   appType: AppType = 'entertainment',
-  probabilityCalc?: Record<string, any> | null
+  probabilityCalc?: Record<string, any> | null,
+  meta?: {
+    // Which formula produced the number. Defaults to the calc's version, or
+    // 'manual' when there is no calculation.
+    predictorVersion?: string
+    // True when the song was picked mainly to learn something; false when
+    // picked because it should land. Leave undefined when nobody said.
+    exploration?: boolean
+  }
 ) {
   // Find or create canonical content record
   const contentId = await findOrCreateContent(
@@ -367,6 +379,8 @@ export async function savePrediction(
     predicted_at: new Date().toISOString()
   }
   if (probabilityCalc) row.probability_calc = probabilityCalc
+  row.predictor_version = meta?.predictorVersion ?? probabilityCalc?.version ?? 'manual'
+  if (typeof meta?.exploration === 'boolean') row.exploration = meta.exploration
 
   let { data: prediction, error } = await supabase
     .from('predictions')
@@ -374,10 +388,14 @@ export async function savePrediction(
     .select('id')
     .single()
 
-  // If the database doesn't have the probability_calc column yet, save without it.
-  if (error && probabilityCalc && /probability_calc/.test(error.message || '')) {
-    console.warn('probability_calc column missing; saving prediction without the calculation')
-    delete row.probability_calc
+  // If the database doesn't have one of the newer columns yet, save without it.
+  // The error names one missing column at a time, so keep going until none match.
+  for (let attempt = 0; attempt < OPTIONAL_PREDICTION_COLUMNS.length; attempt++) {
+    const message = error?.message || ''
+    const col = OPTIONAL_PREDICTION_COLUMNS.find(c => c in row && message.includes(c))
+    if (!error || !col) break
+    console.warn(`${col} column missing; saving prediction without it`)
+    delete row[col]
     ;({ data: prediction, error } = await supabase
       .from('predictions')
       .insert(row)
@@ -455,6 +473,35 @@ export function summarizeComponentCalibration(
       brier: n ? sumSq / n : 0
     }
   }).filter(c => c.count > 0)
+}
+
+// Whole-system calibration across every listener, by formula version and part.
+// Totals only (see migration 017). Returns null if the function isn't there yet.
+export interface SystemCalibrationRow {
+  predictorVersion: string
+  part: 'stated' | 'blend' | 'claude' | 'shape' | 'listeners'
+  count: number
+  listeners: number
+  avgPredicted: number
+  actual: number
+  brier: number
+}
+
+export async function getSystemCalibration(appType: AppType = 'music'): Promise<SystemCalibrationRow[] | null> {
+  const { data, error } = await supabase.rpc('get_system_calibration', { app_type_filter: appType })
+  if (error) {
+    console.warn('System calibration unavailable:', error.message)
+    return null
+  }
+  return (data || []).map((r: any) => ({
+    predictorVersion: r.predictor_version,
+    part: r.part,
+    count: Number(r.rating_count),
+    listeners: Number(r.listener_count),
+    avgPredicted: Number(r.avg_predicted),
+    actual: Number(r.actual_rate),
+    brier: Number(r.brier)
+  }))
 }
 
 // Get pending predictions (committed but no outcome yet)
@@ -550,6 +597,72 @@ export async function recordOutcome(
     return false
   }
 
+  return true
+}
+
+// ---------------------------------------------------------------------------
+// Listener assessments: what each rating teaches.
+// One record per rated prediction. The listener's note stays in
+// predictions.notes; the record keeps the conversation about the song after
+// the rating, word for word, and Claude's short summary of why it hit, missed
+// or sat on the fence. The summary is a separate, versioned layer, so it can
+// be rewritten from the raw text later.
+// ---------------------------------------------------------------------------
+
+export type AssessmentOutcome = 'hit' | 'fence' | 'miss'
+
+export interface AssessmentTurn {
+  // 'app' is the outcome message the app sends Abre; 'assistant' is Abre;
+  // 'user' is the listener.
+  role: 'app' | 'assistant' | 'user'
+  content: string
+  at: string
+}
+
+// Start the record when an outcome is recorded. Returns its id, or null if it
+// couldn't be saved (for example, the table isn't there yet).
+export async function createAssessment(
+  predictionId: string,
+  outcome: AssessmentOutcome,
+  conversation: AssessmentTurn[]
+): Promise<string | null> {
+  const { data, error } = await supabase
+    .from('prediction_assessments')
+    .upsert(
+      { prediction_id: predictionId, outcome, conversation, updated_at: new Date().toISOString() },
+      { onConflict: 'prediction_id' }
+    )
+    .select('id')
+    .single()
+
+  if (error || !data) {
+    console.warn('Could not save assessment:', error?.message)
+    return null
+  }
+  return data.id
+}
+
+export async function updateAssessment(
+  assessmentId: string,
+  patch: {
+    conversation?: AssessmentTurn[]
+    capture_closed?: boolean
+    summary?: string | null
+    summary_version?: string
+    summary_model?: string
+  }
+): Promise<boolean> {
+  const row: Record<string, any> = { ...patch, updated_at: new Date().toISOString() }
+  if ('summary' in patch) row.summarized_at = new Date().toISOString()
+  const { error } = await supabase
+    .from('prediction_assessments')
+    .update(row)
+    .eq('id', assessmentId)
+
+  if (error) {
+    console.warn('Could not update assessment:', error.message)
+    return false
+  }
   return true
 }
 

@@ -114,6 +114,9 @@ export interface ProbabilityCalc {
   // When the user gave their own number, it stays the headline; the blend is the app's.
   user_probability: number | null
   notes: string[]
+  // Why the song was picked (set by the chat route): exploration = picked
+  // mainly to learn something. Not part of the formula.
+  selection?: { exploration: boolean; reason: string | null }
 }
 
 const clamp01 = (p: number) => Math.min(P_MAX, Math.max(P_MIN, p))
