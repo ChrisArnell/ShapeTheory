@@ -119,10 +119,14 @@ export async function saveUserProfile(
 }
 
 // Get user's full history for Abre context
+// How many completed predictions Abre sees one by one. The stats and the
+// confidence bands always cover every completed prediction.
+export const CHAT_HISTORY_LIMIT = 100
+
 export async function getUserHistoryForChat(userId: string, appType: AppType = 'entertainment') {
   const [pending, completed, stats, profile] = await Promise.all([
     getPendingPredictions(userId, appType),
-    getCompletedPredictions(userId, appType),
+    getCompletedPredictions(userId, appType, CHAT_HISTORY_LIMIT),
     getPredictionStats(userId, appType),
     getUserProfile(userId, appType)
   ])
@@ -838,6 +842,51 @@ export function summarizeOutcomes(scoredNewestFirst: ScoredOutcome[]): OutcomeSu
   }
 }
 
+// Breakdown of the record by Abre's stated hit chance, so Abre can answer
+// questions like "how do your 80%+ calls do?" from counts instead of guessing.
+export interface ConfidenceBand {
+  label: string                    // e.g. "80-100%"
+  min: number                      // inclusive, 0-100
+  max: number                      // inclusive, 0-100
+  total: number
+  hits: number
+  fences: number
+  misses: number
+  hitRate: number | null           // (hits + fences / 2) / total
+  avgPredicted: number | null      // average stated hit chance in the band, 0-1
+}
+
+export const CONFIDENCE_BANDS: { label: string; min: number; max: number }[] = [
+  { label: '80-100%', min: 80, max: 100 },
+  { label: '60-79%', min: 60, max: 79 },
+  { label: '40-59%', min: 40, max: 59 },
+  { label: '0-39%', min: 0, max: 39 }
+]
+
+export function summarizeByConfidenceBand(scored: ScoredOutcome[]): ConfidenceBand[] {
+  return CONFIDENCE_BANDS.map(band => {
+    const inBand = scored.filter(s =>
+      s.hitProbability !== null && s.hitProbability !== undefined &&
+      Math.round(s.hitProbability) >= band.min && Math.round(s.hitProbability) <= band.max
+    )
+    const hits = inBand.filter(s => s.outcome === 'hit').length
+    const fences = inBand.filter(s => s.outcome === 'fence').length
+    const misses = inBand.filter(s => s.outcome === 'miss').length
+    const total = inBand.length
+    return {
+      ...band,
+      total,
+      hits,
+      fences,
+      misses,
+      hitRate: total > 0 ? (hits + fences * 0.5) / total : null,
+      avgPredicted: total > 0
+        ? inBand.reduce((sum, s) => sum + (s.hitProbability as number), 0) / total / 100
+        : null
+    }
+  })
+}
+
 // Get prediction track-record stats for a user, over all completed predictions,
 // ordered the same way as getCompletedPredictions.
 export async function getPredictionStats(userId: string, appType: AppType = 'entertainment') {
@@ -856,8 +905,12 @@ export async function getPredictionStats(userId: string, appType: AppType = 'ent
     return null
   }
 
-  return summarizeOutcomes((data || []).map(p => ({
+  const scored = (data || []).map(p => ({
     outcome: outcomeFromActual(p.actual_enjoyment),
     hitProbability: p.predicted_enjoyment
-  })))
+  }))
+  return {
+    ...summarizeOutcomes(scored),
+    bands: summarizeByConfidenceBand(scored)
+  }
 }

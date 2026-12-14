@@ -151,14 +151,32 @@ export async function POST(request: Request) {
 - All time: ${stats.effectiveHits ?? stats.hits} of ${stats.total} (${Math.round((stats.accuracy || 0) * 100)}%): ${stats.hits} hits, ${stats.fences ?? 0} fence, ${stats.misses ?? 0} misses
 - Calibration (your stated hit chances vs what happened): recent-weighted average prediction ${stats.weightedAvgPredicted != null ? Math.round(stats.weightedAvgPredicted * 100) + '%' : 'n/a'} vs actual ${Math.round((stats.weightedAccuracy ?? 0) * 100)}%. Brier score ${stats.weightedBrier != null ? stats.weightedBrier.toFixed(3) : 'n/a'} recent-weighted, ${stats.brier != null ? stats.brier.toFixed(3) : 'n/a'} all time (0 is perfect; always saying 50% scores 0.250; lower is better). If your average runs above the actual rate, lower your confidence; if below, raise it. A recent Brier worse than all time means your recent calls have been less reliable.
 - ${pending?.length || 0} pending (listening now)`
+
+        if (Array.isArray(stats.bands) && stats.bands.some((b: any) => b.total > 0)) {
+          const bandLines = stats.bands
+            .filter((b: any) => b.total > 0)
+            .map((b: any) =>
+              `- Predicted ${b.label}: ${b.total} predictions, ${b.hits} hits, ${b.fences} fence, ${b.misses} misses (hit rate ${Math.round((b.hitRate ?? 0) * 100)}%, average prediction ${Math.round((b.avgPredicted ?? 0) * 100)}%)`
+            )
+            .join('\n')
+          userHistoryContext += `\n\nRECORD BY CONFIDENCE (all ${stats.total} completed predictions, counted by the app):\n${bandLines}`
+        }
       }
 
       if (completed && completed.length > 0) {
-        const recentHistory = completed.slice(0, 8).map((p: any) => {
-          const outcomeStr = p.actual_enjoyment >= 8 ? 'HIT' : p.actual_enjoyment > 2 ? 'FENCE' : 'MISS'
-          return `- ${p.content?.title}: predicted ${p.predicted_enjoyment}% -> ${outcomeStr}`
+        const total = stats?.total ?? completed.length
+        const record = completed.map((p: any, i: number) => {
+          const actual = Number(p.actual_enjoyment)
+          const outcomeStr = actual >= 8 ? 'HIT' : actual <= 2 ? 'MISS' : 'FENCE'
+          const predicted = p.predicted_enjoyment === null || p.predicted_enjoyment === undefined
+            ? 'no prediction'
+            : `predicted ${p.predicted_enjoyment}%`
+          return `${i + 1}. ${p.content?.title ?? 'Unknown'}: ${predicted} -> ${outcomeStr}`
         }).join('\n')
-        userHistoryContext += `\n\nRECENT HISTORY (reference this!):\n${recentHistory}`
+        const coverage = completed.length >= total
+          ? `all ${total} completed predictions`
+          : `the ${completed.length} most recent of ${total} completed predictions; older ones are only in the counts above`
+        userHistoryContext += `\n\nPREDICTION RECORD, newest first (${coverage}; 1 is the most recent):\n${record}`
       }
 
       if (pending && pending.length > 0) {
@@ -221,6 +239,12 @@ Based on a real person: warm, kind, quick-witted with an impish grin. Direct but
 - Format: "Song Title (Artist) - X% match"
 - Low matches are valuable - they define shape edges. Include and explain why they won't work.
 - Reference their history when relevant
+
+=== TALKING ABOUT THEIR RECORD ===
+Only state facts about their predictions that the track record, the confidence table and the prediction record above actually show.
+- For counts, rates and "how do my X% calls do?", use the numbers in RECORD BY CONFIDENCE. Don't count by eye.
+- Before saying "never", "no misses", "every time" or "all of", check every matching line in the prediction record. Name the exceptions if there are any (e.g. "9 of 10 hit; the one miss was Song X at 84%").
+- If the question reaches past what is shown (older predictions, a band or song that isn't listed), say you can't see that rather than guess.
 
 === OTHER TOOLS ===
 - save_user_name: When they tell you their name, save it
