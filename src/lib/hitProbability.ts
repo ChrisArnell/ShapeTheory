@@ -117,6 +117,16 @@ export interface ProbabilityCalc {
   // Why the song was picked (set by the chat route): exploration = picked
   // mainly to learn something. Not part of the formula.
   selection?: { exploration: boolean; reason: string | null }
+  // Whether Claude looked the song up on the web first (set by the chat
+  // route, see songSearch.ts). Not part of the formula.
+  search?: {
+    version: string
+    used: boolean
+    confidence_before: number | null
+    queries: { query: string; completed: boolean; error: string | null }[]
+    reply_searches: number
+    low_knowledge_max: number
+  }
 }
 
 const clamp01 = (p: number) => Math.min(P_MAX, Math.max(P_MIN, p))
@@ -227,5 +237,6 @@ export function describeCalc(c: ProbabilityCalc): string {
   if (c.components.listeners) {
     parts.push(`listeners ${pct(c.components.listeners.p)} (${c.components.listeners.evidence.n_eff.toFixed(1)} ratings)`)
   }
+  if (c.search?.used) parts.push('looked up')
   return parts.join(' · ')
 }
