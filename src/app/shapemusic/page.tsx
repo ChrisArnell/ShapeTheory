@@ -19,6 +19,8 @@ import {
   getPendingPredictions,
   getCompletedPredictions,
   getComponentCalibration,
+  getSystemCalibration,
+  type SystemCalibrationRow,
   type ComponentCalibration,
   getOrCreateAppUser,
   getAppUserId,
@@ -280,6 +282,7 @@ export default function ShapeMusicHome() {
   const [activePredictions, setActivePredictions] = useState<LocalPrediction[]>([])
   const [completedPredictions, setCompletedPredictions] = useState<CompletedPrediction[]>([])
   const [componentCalibration, setComponentCalibration] = useState<ComponentCalibration[] | null>(null)
+  const [systemCalibration, setSystemCalibration] = useState<SystemCalibrationRow[] | null>(null)
   const [historyExpanded, setHistoryExpanded] = useState(false)
   const [showAppInfo, setShowAppInfo] = useState(false)
   const [showAbreInfo, setShowAbreInfo] = useState(false)
@@ -546,6 +549,7 @@ export default function ShapeMusicHome() {
 
         // Per-part calibration of calculated hit chances (none until outcomes come in)
         getComponentCalibration(appUserId, APP_TYPE).then(setComponentCalibration)
+        getSystemCalibration(APP_TYPE).then(setSystemCalibration)
 
         // Load completed predictions
         const completed = await getCompletedPredictions(appUserId, APP_TYPE, null)
@@ -864,6 +868,7 @@ export default function ShapeMusicHome() {
 
       setActivePredictions(prev => prev.filter(p => p.id !== predictionId))
       getComponentCalibration(appUserId!, APP_TYPE).then(setComponentCalibration)
+      getSystemCalibration(APP_TYPE).then(setSystemCalibration)
 
       // Send outcome to Abre (including fence now)
       if (shape && appUserId) {
@@ -1470,6 +1475,28 @@ export default function ShapeMusicHome() {
                                 Brier score: {summary.weightedBrier.toFixed(3)} recent, {(summary.brier ?? 0).toFixed(3)} all time (0 is perfect; always saying 50% scores 0.250)
                               </div>
                             )}
+                            {(() => {
+                              const overall = systemCalibration?.find(r => r.predictorVersion === 'all' && r.part === 'stated')
+                              if (!overall) return null
+                              const partNames: Record<string, string> = { stated: 'shown', blend: 'blend', claude: "Claude's judgment", shape: 'shape match', listeners: 'similar listeners' }
+                              const versions = Array.from(new Set(
+                                (systemCalibration || []).map(r => r.predictorVersion).filter(v => v !== 'all')
+                              )).sort()
+                              return (
+                                <div className="text-xs text-gray-500">
+                                  Whole system: Brier {overall.brier.toFixed(3)} across {overall.count} ratings from {overall.listeners} {overall.listeners === 1 ? 'listener' : 'listeners'}
+                                  {versions.map(v => {
+                                    const rows = (systemCalibration || []).filter(r => r.predictorVersion === v)
+                                    const parts = rows.filter(r => r.part !== 'stated')
+                                    const shown = rows.find(r => r.part === 'stated')
+                                    const detail = parts.length > 0
+                                      ? parts.map(r => `${partNames[r.part]} ${r.brier.toFixed(3)}${r.count !== (shown?.count ?? r.count) ? ` (${r.count})` : ''}`).join(' · ')
+                                      : `${shown?.brier.toFixed(3) ?? ''}`
+                                    return <div key={v}>{v} ({shown?.count ?? 0} rated): {detail}</div>
+                                  })}
+                                </div>
+                              )
+                            })()}
                             {componentCalibration && componentCalibration.length > 0 && (
                               <div className="text-xs text-gray-500">
                                 Calculated hit chances, Brier by part ({componentCalibration[0].count} rated):{' '}

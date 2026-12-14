@@ -475,6 +475,35 @@ export function summarizeComponentCalibration(
   }).filter(c => c.count > 0)
 }
 
+// Whole-system calibration across every listener, by formula version and part.
+// Totals only (see migration 017). Returns null if the function isn't there yet.
+export interface SystemCalibrationRow {
+  predictorVersion: string
+  part: 'stated' | 'blend' | 'claude' | 'shape' | 'listeners'
+  count: number
+  listeners: number
+  avgPredicted: number
+  actual: number
+  brier: number
+}
+
+export async function getSystemCalibration(appType: AppType = 'music'): Promise<SystemCalibrationRow[] | null> {
+  const { data, error } = await supabase.rpc('get_system_calibration', { app_type_filter: appType })
+  if (error) {
+    console.warn('System calibration unavailable:', error.message)
+    return null
+  }
+  return (data || []).map((r: any) => ({
+    predictorVersion: r.predictor_version,
+    part: r.part,
+    count: Number(r.rating_count),
+    listeners: Number(r.listener_count),
+    avgPredicted: Number(r.avg_predicted),
+    actual: Number(r.actual_rate),
+    brier: Number(r.brier)
+  }))
+}
+
 // Get pending predictions (committed but no outcome yet)
 export async function getPendingPredictions(userId: string, appType: AppType = 'entertainment') {
   const { data, error } = await supabase
