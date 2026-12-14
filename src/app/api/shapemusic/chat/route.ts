@@ -149,6 +149,7 @@ export async function POST(request: Request) {
         userHistoryContext += `\n\nUSER'S PREDICTION TRACK RECORD:
 - Recent-weighted hit rate: ${Math.round((stats.weightedAccuracy ?? stats.accuracy ?? 0) * 100)}% (each prediction counts less the further back it is; one 10 predictions back counts half; fence counts as half a hit). Quote this as their hit rate.
 - All time: ${stats.effectiveHits ?? stats.hits} of ${stats.total} (${Math.round((stats.accuracy || 0) * 100)}%): ${stats.hits} hits, ${stats.fences ?? 0} fence, ${stats.misses ?? 0} misses
+- Calibration (your stated hit chances vs what happened): recent-weighted average prediction ${stats.weightedAvgPredicted != null ? Math.round(stats.weightedAvgPredicted * 100) + '%' : 'n/a'} vs actual ${Math.round((stats.weightedAccuracy ?? 0) * 100)}%. Brier score ${stats.weightedBrier != null ? stats.weightedBrier.toFixed(3) : 'n/a'} recent-weighted, ${stats.brier != null ? stats.brier.toFixed(3) : 'n/a'} all time (0 is perfect; always saying 50% scores 0.250; lower is better). If your average runs above the actual rate, lower your confidence; if below, raise it. A recent Brier worse than all time means your recent calls have been less reliable.
 - ${pending?.length || 0} pending (listening now)`
       }
 

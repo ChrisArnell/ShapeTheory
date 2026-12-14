@@ -765,16 +765,22 @@ export function outcomeScore(outcome: PredictionOutcome): number {
 }
 
 // Weighted average of values ordered newest first, using the recency weights above.
-export function recencyWeightedAverage(valuesNewestFirst: number[]): number | null {
-  if (valuesNewestFirst.length === 0) return null
+// A null keeps its place in the order (so later values keep their weight) but is skipped.
+export function recencyWeightedAverage(valuesNewestFirst: (number | null)[]): number | null {
   let weighted = 0
   let totalWeight = 0
   valuesNewestFirst.forEach((value, k) => {
+    if (value === null || Number.isNaN(value)) return
     const weight = Math.pow(0.5, k / HIT_RATE_HALF_LIFE)
     weighted += weight * value
     totalWeight += weight
   })
-  return weighted / totalWeight
+  return totalWeight > 0 ? weighted / totalWeight : null
+}
+
+function plainAverage(values: (number | null)[]): number | null {
+  const present = values.filter((v): v is number => v !== null && !Number.isNaN(v))
+  return present.length > 0 ? present.reduce((a, b) => a + b, 0) / present.length : null
 }
 
 export interface OutcomeSummary {
@@ -785,16 +791,38 @@ export interface OutcomeSummary {
   effectiveHits: number            // hits + half of fences
   accuracy: number | null          // raw rate: effectiveHits / total
   weightedAccuracy: number | null  // recency-weighted rate, the headline number
+  // Calibration: Abre's stated hit chance against what happened.
+  // Brier score = mean of (p - o)^2, p = hit chance 0-1, o = 1 hit, 0.5 fence, 0 miss.
+  // 0 is perfect; 0.25 is what always saying 50% scores.
+  avgPredicted: number | null          // all-time average hit chance, 0-1
+  weightedAvgPredicted: number | null  // recency-weighted average hit chance, 0-1
+  brier: number | null                 // all-time Brier score
+  weightedBrier: number | null         // recency-weighted Brier score
+}
+
+export interface ScoredOutcome {
+  outcome: PredictionOutcome
+  hitProbability: number | null  // Abre's hit chance, 0-100
 }
 
 // Summarize outcomes ordered newest first. Every screen and Abre use this,
 // so they all report the same numbers.
-export function summarizeOutcomes(outcomesNewestFirst: PredictionOutcome[]): OutcomeSummary {
-  const total = outcomesNewestFirst.length
-  const hits = outcomesNewestFirst.filter(o => o === 'hit').length
-  const fences = outcomesNewestFirst.filter(o => o === 'fence').length
-  const misses = outcomesNewestFirst.filter(o => o === 'miss').length
+export function summarizeOutcomes(scoredNewestFirst: ScoredOutcome[]): OutcomeSummary {
+  const outcomes = scoredNewestFirst.map(s => s.outcome)
+  const total = outcomes.length
+  const hits = outcomes.filter(o => o === 'hit').length
+  const fences = outcomes.filter(o => o === 'fence').length
+  const misses = outcomes.filter(o => o === 'miss').length
   const effectiveHits = hits + fences * 0.5
+
+  const probabilities = scoredNewestFirst.map(s =>
+    s.hitProbability === null || s.hitProbability === undefined ? null : s.hitProbability / 100
+  )
+  const squaredErrors = scoredNewestFirst.map((s, i) => {
+    const p = probabilities[i]
+    return p === null ? null : Math.pow(p - outcomeScore(s.outcome), 2)
+  })
+
   return {
     total,
     hits,
@@ -802,7 +830,11 @@ export function summarizeOutcomes(outcomesNewestFirst: PredictionOutcome[]): Out
     misses,
     effectiveHits,
     accuracy: total > 0 ? effectiveHits / total : null,
-    weightedAccuracy: recencyWeightedAverage(outcomesNewestFirst.map(outcomeScore))
+    weightedAccuracy: recencyWeightedAverage(outcomes.map(outcomeScore)),
+    avgPredicted: plainAverage(probabilities),
+    weightedAvgPredicted: recencyWeightedAverage(probabilities),
+    brier: plainAverage(squaredErrors),
+    weightedBrier: recencyWeightedAverage(squaredErrors)
   }
 }
 
@@ -811,7 +843,7 @@ export function summarizeOutcomes(outcomesNewestFirst: PredictionOutcome[]): Out
 export async function getPredictionStats(userId: string, appType: AppType = 'entertainment') {
   const { data, error } = await supabase
     .from('predictions')
-    .select('actual_enjoyment, completed_at')
+    .select('actual_enjoyment, predicted_enjoyment, completed_at')
     .eq('user_id', userId)
     .eq('app_type', appType)
     .not('actual_enjoyment', 'is', null)
@@ -824,5 +856,8 @@ export async function getPredictionStats(userId: string, appType: AppType = 'ent
     return null
   }
 
-  return summarizeOutcomes((data || []).map(p => outcomeFromActual(p.actual_enjoyment)))
+  return summarizeOutcomes((data || []).map(p => ({
+    outcome: outcomeFromActual(p.actual_enjoyment),
+    hitProbability: p.predicted_enjoyment
+  })))
 }

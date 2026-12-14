@@ -14,7 +14,6 @@ import {
   recordOutcome,
   outcomeFromActual,
   summarizeOutcomes,
-  recencyWeightedAverage,
   HIT_RATE_HALF_LIFE,
   deletePrediction,
   getPendingPredictions,
@@ -1257,7 +1256,9 @@ export default function ShapeMusicHome() {
                       {(() => {
                         // completedPredictions is newest first (database order, new outcomes prepended),
                         // the same order Abre's stats use.
-                        const summary = summarizeOutcomes(completedPredictions.map(p => p.outcome))
+                        const summary = summarizeOutcomes(
+                          completedPredictions.map(p => ({ outcome: p.outcome, hitProbability: p.hit_probability }))
+                        )
                         const { total, effectiveHits } = summary
 
                         if (total === 0) {
@@ -1266,9 +1267,7 @@ export default function ShapeMusicHome() {
 
                         const weightedRate = Math.round((summary.weightedAccuracy ?? 0) * 100)
                         const rawRate = Math.round((summary.accuracy ?? 0) * 100)
-                        const weightedAvgPrediction = Math.round(
-                          recencyWeightedAverage(completedPredictions.map(p => p.hit_probability)) ?? 0
-                        )
+                        const weightedAvgPrediction = Math.round((summary.weightedAvgPredicted ?? 0) * 100)
 
                         // Need at least 10 predictions to assess calibration
                         const canAssessCalibration = total >= 10
@@ -1292,6 +1291,11 @@ export default function ShapeMusicHome() {
                                   : ' - Predictions running cold'
                               )}
                             </div>
+                            {summary.weightedBrier !== null && (
+                              <div className="text-xs text-gray-500">
+                                Brier score: {summary.weightedBrier.toFixed(3)} recent, {(summary.brier ?? 0).toFixed(3)} all time (0 is perfect; always saying 50% scores 0.250)
+                              </div>
+                            )}
                           </div>
                         )
                       })()}
