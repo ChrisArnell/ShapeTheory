@@ -127,6 +127,9 @@ export interface ProbabilityCalc {
     reply_searches: number
     low_knowledge_max: number
   }
+  // Prognostic split of the blend (set by the chat route, see decomposePrognosis).
+  // For the record only: never shown to the listener. Not part of the formula.
+  prognosis?: Prognosis | null
 }
 
 const clamp01 = (p: number) => Math.min(P_MAX, Math.max(P_MIN, p))
@@ -239,4 +242,107 @@ export function describeCalc(c: ProbabilityCalc): string {
   }
   if (c.search?.used) parts.push('looked up')
   return parts.join(' · ')
+}
+
+// ---------------------------------------------------------------------------
+// Prognostic split (version pg-v1)
+//
+// Splits each calculated hit chance into a prognostic part and two modifiers,
+// so the parts can be scored separately once outcomes come in:
+//   general appeal  G: Claude's estimate of the hit chance for an average listener
+//                      (0-100, no knowledge of this listener).
+//   shape modifier:    how far everything about THIS listener (Claude's read of
+//                      them, the shape match, similar listeners) moves the chance
+//                      away from G, with mood and context left out.
+//   context modifier:  how far the listener's current mood or stated situation
+//                      moves it on top of that. Null when none is known.
+// The modifiers are additive in log-odds, so
+//   logit(final) = logit(G) + shape.logit + context.logit   (exactly)
+// where final is the blend before rounding (calc.blended is it rounded to 0.001).
+// Mood and context only reach the blend through Claude's judgment, so the blend
+// without context is the same blend with Claude's judgment swapped for its
+// judgment without context. Point deltas are stored too, for reading.
+// Nothing here changes the hit chance itself.
+// ---------------------------------------------------------------------------
+
+export const PROGNOSIS_VERSION = 'pg-v1'
+
+export interface Prognosis {
+  version: string
+  general_appeal: number // probability 0-1
+  final: number // unrounded blend, 0-1
+  without_context: number // blend with Claude's no-context judgment, 0-1
+  shape: { logit: number; points: number }
+  context: { logit: number; points: number } | null
+  inputs: {
+    general_appeal: number // as Claude gave it, 0-100
+    claude_with_context: number | null // 0-100
+    claude_without_context: number | null // 0-100, null when not given
+    mood: string | null
+    mood_updated_at: string | null
+    context_known: boolean
+  }
+  notes: string[]
+}
+
+const logit = (p: number) => Math.log(p / (1 - p))
+const r4 = (x: number) => Math.round(x * 10000) / 10000
+
+// The blend from a calc's stored parts and weights, optionally with Claude's
+// judgment replaced. Same arithmetic as calculateHitProbability, unrounded.
+export function blendFromCalc(c: ProbabilityCalc, claudeP?: number): number {
+  const w = c.weights
+  const total = w.claude + w.shape + w.listeners
+  if (total <= 0) return clamp01(OVERALL_HIT_RATE)
+  const cp = claudeP ?? c.components.claude?.p ?? 0
+  return clamp01(
+    (cp * w.claude + (c.components.shape?.p ?? 0) * w.shape + (c.components.listeners?.p ?? 0) * w.listeners) / total
+  )
+}
+
+export function decomposePrognosis(c: ProbabilityCalc, input: {
+  generalAppeal: unknown // 0-100
+  claudeWithoutContext: unknown // 0-100
+  mood: string | null
+  moodUpdatedAt: string | null
+}): Prognosis | null {
+  const ga = Number(input.generalAppeal)
+  if (input.generalAppeal == null || !Number.isFinite(ga)) return null
+  const notes: string[] = []
+  const G = clamp01(ga / 100)
+  const final = blendFromCalc(c)
+
+  const c0raw = Number(input.claudeWithoutContext)
+  const c0 = input.claudeWithoutContext != null && Number.isFinite(c0raw) ? c0raw : null
+  const mood = input.mood && input.mood.trim() ? input.mood.trim().slice(0, 200) : null
+  const contextKnown = mood != null || c0 != null
+
+  let withoutContext = final
+  let context: Prognosis['context'] = null
+  if (c0 != null && c.components.claude) {
+    withoutContext = blendFromCalc(c, clamp01(c0 / 100))
+    context = { logit: r4(logit(final) - logit(withoutContext)), points: r4((final - withoutContext) * 100) }
+  } else if (c0 != null) {
+    notes.push('no Claude judgment in the blend; context modifier not computed')
+  } else if (contextKnown) {
+    notes.push('mood known but no judgment without context given')
+  }
+
+  return {
+    version: PROGNOSIS_VERSION,
+    general_appeal: r4(G),
+    final: r4(final),
+    without_context: r4(withoutContext),
+    shape: { logit: r4(logit(withoutContext) - logit(G)), points: r4((withoutContext - G) * 100) },
+    context,
+    inputs: {
+      general_appeal: ga,
+      claude_with_context: c.components.claude ? Math.round(c.components.claude.p * 1000) / 10 : null,
+      claude_without_context: c0,
+      mood,
+      mood_updated_at: input.moodUpdatedAt ?? null,
+      context_known: contextKnown,
+    },
+    notes,
+  }
 }
