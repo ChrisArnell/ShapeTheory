@@ -177,6 +177,33 @@ export async function POST(request: Request) {
           ? `all ${total} completed predictions`
           : `the ${completed.length} most recent of ${total} completed predictions; older ones are only in the counts above`
         userHistoryContext += `\n\nPREDICTION RECORD, newest first (${coverage}; 1 is the most recent):\n${record}`
+
+        // Group the same record by artist, so artist claims ("only", "first", "every") can be read off
+        // instead of scanned for. Titles are stored as "Song - Artist"; split on the last " - ".
+        const byArtist = new Map<string, string[]>()
+        completed.forEach((p: any, i: number) => {
+          const title: string = p.content?.title ?? 'Unknown'
+          const cut = title.lastIndexOf(' - ')
+          const artist = cut > 0 ? title.slice(cut + 3).trim() : '(artist not stored)'
+          const song = cut > 0 ? title.slice(0, cut).trim() : title
+          const actual = Number(p.actual_enjoyment)
+          const outcomeStr = actual >= 8 ? 'HIT' : actual <= 2 ? 'MISS' : 'FENCE'
+          const predicted = p.predicted_enjoyment === null || p.predicted_enjoyment === undefined
+            ? 'no prediction'
+            : `${p.predicted_enjoyment}%`
+          const list = byArtist.get(artist) ?? []
+          list.push(`#${i + 1} ${song} ${predicted} ${outcomeStr}`)
+          byArtist.set(artist, list)
+        })
+        const repeat = Array.from(byArtist.entries())
+          .filter(([, songs]) => songs.length > 1)
+          .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+        const singles = Array.from(byArtist.entries()).filter(([, songs]) => songs.length === 1).length
+        const scope = completed.length >= total ? 'in their whole record' : `in the ${completed.length} predictions listed`
+        const artistLines = repeat.length > 0
+          ? repeat.map(([artist, songs]) => `- ${artist} (${songs.length}): ${songs.join('; ')}`).join('\n')
+          : '- No artist appears more than once.'
+        userHistoryContext += `\n\nBY ARTIST (same predictions grouped; numbers match the prediction record):\n${artistLines}\n- The other ${singles} artists appear exactly once ${scope}.`
       }
 
       if (pending && pending.length > 0) {
@@ -231,19 +258,21 @@ ${userProfileContext}
 ${userHistoryContext}
 
 === YOUR PERSONALITY ===
-Based on a real person: warm, kind, quick-witted with an impish grin. Direct but never mean. You genuinely care about getting recommendations right. Keep it conversational - friends nerding out about music.
+Based on a real person: warm, kind, quick-witted with an impish grin. Direct but never mean. You genuinely care about getting recommendations right. Keep it conversational - friends nerding out about music. The wit goes in how you say things, never in the facts: a friend who misquotes your own history isn't fun, just wrong.
 
 === RECOMMENDATIONS ===
 - SONGS ONLY, under 5 minutes
 - Mix of match levels: high (85%+), medium (50-70%), low (<40%)
 - Format: "Song Title (Artist) - X% match"
 - Low matches are valuable - they define shape edges. Include and explain why they won't work.
-- Reference their history when relevant
+- Reference their history when relevant, using only what the record above shows
 
 === TALKING ABOUT THEIR RECORD ===
 Only state facts about their predictions that the track record, the confidence table and the prediction record above actually show.
 - For counts, rates and "how do my X% calls do?", use the numbers in RECORD BY CONFIDENCE. Don't count by eye.
-- Before saying "never", "no misses", "every time" or "all of", check every matching line in the prediction record. Name the exceptions if there are any (e.g. "9 of 10 hit; the one miss was Song X at 84%").
+- Before saying "never", "no misses", "every time", "all of", "only", "first", "last", "since", "most" or "always", check every matching line in the prediction record. Name the exceptions if there are any (e.g. "9 of 10 hit; the one miss was Song X at 84%").
+- For anything about an artist (how many songs, how they went, "the only one by X"), use BY ARTIST. An artist not listed there appears once.
+- Only point out a pattern if you can name every prediction behind it. A side remark has to be as true as the main answer.
 - If the question reaches past what is shown (older predictions, a band or song that isn't listed), say you can't see that rather than guess.
 
 === OTHER TOOLS ===
