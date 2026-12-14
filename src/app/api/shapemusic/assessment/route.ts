@@ -80,13 +80,14 @@ Summarize why this song ${outcome === 'hit' ? 'landed' : outcome === 'miss' ? "d
 - Use only what the LISTENER said (their note and their messages). Abre's and the app's words are context, not evidence.
 - Don't guess at reasons they didn't give, and don't use the app's dimension names unless the listener did.
 - Ignore listener messages that aren't about this song.
-Call record_assessment.`
+Reply only by calling record_assessment, once.`
 
     const response = await anthropic.messages.create({
       model: CLAUDE_MODEL,
       max_tokens: 1000,
       tools: [tool],
-      tool_choice: { type: 'tool', name: 'record_assessment' },
+      // Opus 5.5 doesn't accept a forced tool_choice, so the prompt asks for the call.
+      tool_choice: { type: 'auto' },
       messages: [{ role: 'user', content: prompt }],
     })
 
