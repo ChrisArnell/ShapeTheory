@@ -102,11 +102,11 @@ function clearChatSession() {
   localStorage.removeItem(CHAT_STORAGE_KEY)
 }
 
-// Auth component inline (music-specific)
+// Beta sign-in: email only, no password, no email sent.
+// The server route finds or creates the account and returns a one-time token,
+// which we trade for a normal Supabase session.
 function MusicAuth({ onAuth }: { onAuth: () => void }) {
   const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
-  const [isSignUp, setIsSignUp] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
@@ -116,19 +116,21 @@ function MusicAuth({ onAuth }: { onAuth: () => void }) {
     setError('')
 
     try {
-      if (isSignUp) {
-        const { error } = await supabase.auth.signUp({
-          email,
-          password,
-        })
-        if (error) throw error
-      } else {
-        const { error } = await supabase.auth.signInWithPassword({
-          email,
-          password,
-        })
-        if (error) throw error
+      const res = await fetch('/api/auth/email-signin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok || !body.token_hash) {
+        throw new Error(body.error || "Couldn't sign you in. Please try again.")
       }
+
+      const { error } = await supabase.auth.verifyOtp({
+        token_hash: body.token_hash,
+        type: 'magiclink',
+      })
+      if (error) throw error
       onAuth()
     } catch (err: any) {
       setError(err.message)
@@ -139,9 +141,7 @@ function MusicAuth({ onAuth }: { onAuth: () => void }) {
 
   return (
     <div className="max-w-sm mx-auto">
-      <h2 className="text-xl font-semibold mb-4">
-        {isSignUp ? 'Create Account' : 'Sign In to Shape Music'}
-      </h2>
+      <h2 className="text-xl font-semibold mb-4">Sign In to Shape Music</h2>
 
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>
@@ -151,19 +151,8 @@ function MusicAuth({ onAuth }: { onAuth: () => void }) {
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             className="w-full p-2 border rounded bg-white dark:bg-gray-900 dark:border-gray-700"
+            autoComplete="email"
             required
-          />
-        </div>
-
-        <div>
-          <label className="block text-sm font-medium mb-1">Password</label>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="w-full p-2 border rounded bg-white dark:bg-gray-900 dark:border-gray-700"
-            required
-            minLength={6}
           />
         </div>
 
@@ -176,18 +165,12 @@ function MusicAuth({ onAuth }: { onAuth: () => void }) {
           disabled={loading}
           className="w-full px-4 py-2 bg-purple-600 text-white rounded hover:bg-purple-700 disabled:opacity-50"
         >
-          {loading ? 'Loading...' : (isSignUp ? 'Sign Up' : 'Sign In')}
+          {loading ? 'Signing in...' : 'Continue'}
         </button>
       </form>
 
       <p className="mt-4 text-sm text-center text-gray-600 dark:text-gray-400">
-        {isSignUp ? 'Already have an account?' : "Don't have an account?"}{' '}
-        <button
-          onClick={() => setIsSignUp(!isSignUp)}
-          className="text-purple-600 hover:underline"
-        >
-          {isSignUp ? 'Sign In' : 'Sign Up'}
-        </button>
+        No password needed. New here? Your email starts a new account.
       </p>
     </div>
   )
