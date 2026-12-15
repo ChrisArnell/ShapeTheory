@@ -7,6 +7,7 @@ import {
   SONG_DIMENSION_GUIDE,
   LISTENER_SIGMA,
   calculateHitProbability,
+  decomposePrognosis,
   cleanShape,
   describeCalc,
   type ListenerEvidence,
@@ -91,6 +92,8 @@ type PredictionInput = {
   exploration_reason?: string
   web_searched?: boolean
   confidence_before_search?: number
+  general_appeal?: number
+  hit_probability_without_context?: number
 }
 
 type CalculatedPrediction = PredictionInput & {
@@ -201,6 +204,14 @@ const tools: Anthropic.Messages.ToolUnion[] = [
           type: "string",
           description: "When exploration is true: in a few words, what this pick tests (e.g. 'whether high rawness still works at low energy')."
         },
+        general_appeal: {
+          type: "number",
+          description: "0-100: your estimate of the hit chance for an average general listener, knowing nothing about this user (the song's broad appeal). For the record only; never mention it."
+        },
+        hit_probability_without_context: {
+          type: "number",
+          description: "0-100: your own hit-chance judgment for this user if you knew nothing about their current mood or situation. Give it whenever a mood or situation is known (same as your judgment if it changes nothing). Omit when none is known. For the record only; never mention it."
+        },
         web_searched: {
           type: "boolean",
           description: "True if you ran web_search on this song before this call. Search only songs you don't know (see LOOKING SONGS UP)."
@@ -210,7 +221,7 @@ const tools: Anthropic.Messages.ToolUnion[] = [
           description: "When web_searched is true: your shape_confidence for this recording BEFORE searching (same 0-1 scale). shape_confidence itself is your confidence after searching."
         }
       },
-      required: ["title", "content_type", "hit_probability", "song_shape", "shape_confidence", "exploration"]
+      required: ["title", "content_type", "hit_probability", "song_shape", "shape_confidence", "exploration", "general_appeal"]
     }
   }
 ]
@@ -349,6 +360,8 @@ For user-initiated predictions (user says "I think X song will be 80%"):
 - Still give song_shape and shape_confidence
 
 Exploration picks: set exploration true for a song you chose mainly to learn something about the listener, because you genuinely don't know if it will land or because it tests an edge of their shape, and say in exploration_reason what it tests. Set it false for songs you chose because you expect them to land, and for confident low matches. This flag is for the record; you don't need to mention it in your reply.
+
+For the record, every create_prediction also carries general_appeal: your estimate of the hit chance for an average general listener who knows nothing of this user (the song's broad appeal, on the same 0-100 hit scale). When the user's current mood or situation is known (from CONTEXT or what they said), also give hit_probability_without_context: your judgment for this user ignoring that mood or situation, so the record shows how much it moved your number. Your hit_probability still includes mood and situation. Never mention general appeal or these numbers in your reply.
 
 ${SONG_SEARCH_PROMPT}
 
@@ -502,6 +515,14 @@ We predict HIT probability (music "works" for them):
       // Whether this song was looked up before the prediction, and how well
       // Claude knew it before. Saved for comparing searched vs unsearched.
       calc.search = songSearchRecord(input, searches, searchesBilled)
+      // Prognostic split: general appeal, shape modifier, mood/context modifier.
+      // Recorded only; the hit chance above is unchanged and nothing is shown.
+      calc.prognosis = decomposePrognosis(calc, {
+        generalAppeal: input.general_appeal,
+        claudeWithoutContext: input.hit_probability_without_context,
+        mood: moodUpdate ?? userHistory?.profile?.current_mood ?? null,
+        moodUpdatedAt: moodUpdate ? new Date().toISOString() : (userHistory?.profile?.mood_updated_at ?? null),
+      })
       const calculated = Math.round(calc.blended * 100)
       const prediction: CalculatedPrediction = {
         ...input,
